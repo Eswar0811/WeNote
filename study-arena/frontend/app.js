@@ -9,13 +9,13 @@ const api = async (path, method = "GET", body) => {
   return r.json();
 };
 const METHOD = {
-  productive_failure: { ic: "🧗", c: "#ff8a5d", n: "Productive failure" },
-  learning_by_teaching: { ic: "🎓", c: "#37e0c1", n: "Learning by teaching" },
-  structured_academic_controversy: { ic: "⚖️", c: "#ff6fb5", n: "Structured controversy" },
-  reciprocal_teaching: { ic: "🔁", c: "#8b7bff", n: "Reciprocal teaching" },
-  team_based_learning: { ic: "🧩", c: "#ffc857", n: "Team-based learning" } };
+  productive_failure: { c: "#a14a3b", n: "Productive failure" },
+  learning_by_teaching: { c: "#3f7d6b", n: "Learning by teaching" },
+  structured_academic_controversy: { c: "#7a5c8a", n: "Structured controversy" },
+  reciprocal_teaching: { c: "#3e6a9e", n: "Reciprocal teaching" },
+  team_based_learning: { c: "#b7791f", n: "Team-based learning" } };
 const STEPS = ["Topic", "Mode", "Panel", "Research", "Warm-up", "Call", "Minutes"];
-const stepper = n => `<div class="steps" aria-label="Progress">${STEPS.map((s, i) => `<span class="${i < n ? "done" : i === n ? "on" : ""}">${i < n ? "✓ " : ""}${s}</span>`).join("")}</div>`;
+const stepper = n => `<div class="steps" aria-label="Progress">${STEPS.map((s, i) => `<span class="${i < n ? "done" : i === n ? "on" : ""}">${i < n ? "" : ""}${s}</span>`).join("")}</div>`;
 
 // ---------- avatars: illustrated faces, one colour + one shape per agent ----------
 const SKIN = ["#f1c9a5", "#d9a47c", "#a8714c", "#e8b896", "#7d4e33", "#f4d4b8"];
@@ -104,12 +104,12 @@ async function init() {
 }
 function setFlag() {
   const f = document.getElementById("liveFlag"), pv = S.cfg.provider;
-  f.textContent = pv === "none" ? "Demo mode · connect an AI" : S.cfg.llm_error ? "⚠ AI error · settings" : pv === "anthropic" ? "● Claude + web search" : "● Free/local AI · open research";
+  f.textContent = pv === "none" ? "Demo mode · connect an AI" : S.cfg.llm_error ? "AI error · settings" : pv === "anthropic" ? "● Claude + web search" : "● Free/local AI · open research";
   f.className = "flag" + (pv !== "none" && !S.cfg.llm_error ? " live" : ""); f.title = S.cfg.llm_error || "Click to connect an AI provider";
 }
 async function settings() {
   const cur = await api("/settings"), P = cur.presets;
-  const d = document.createElement("dialog"); d.style.cssText = "border:1px solid var(--line);border-radius:20px;background:#12152a;color:var(--text);width:min(620px,94vw);padding:26px";
+  const d = document.createElement("dialog"); d.style.cssText = "border-radius:14px;width:min(620px,94vw);padding:28px";
   const sel = cur.provider === "anthropic" ? "anthropic" : cur.provider === "openai" ? (Object.keys(P).find(k => P[k].base_url === cur.base_url) || "custom") : "ollama";
   d.innerHTML = `<h2>Connect an AI</h2><p class="muted">No paid API is required. Research always uses free open sources (Wikipedia, Crossref, arXiv, World Bank, GDELT news). The AI only does the talking, grading and minutes. Keys are saved in a local <code>.env</code> file on the machine running the app.</p>
    <label for="pv">Provider</label><select id="pv"><option value="anthropic">Anthropic Claude (paid; native web search)</option>${Object.entries(P).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("")}</select>
@@ -126,7 +126,7 @@ async function settings() {
   const refresh = async () => { S.cfg = await api("/config"); setFlag(); };
   q("#cl").onclick = () => { d.close(); d.remove(); };
   q("#sv").onclick = async () => { try { await api("/settings", "POST", { provider: q("#pv").value, base_url: q("#bu").value, model: q("#md").value, key: q("#k").value, openalex: q("#ox").value }); await refresh(); q("#m").textContent = "Saved. Press Test connection."; } catch (e) { q("#m").textContent = e.message; } };
-  q("#ts").onclick = async () => { q("#m").textContent = "Testing…"; const r = await api("/settings/test", "POST"); await refresh(); q("#m").innerHTML = r.ok ? `✅ Connected. Model replied: “${esc(r.reply)}”` : `<span style="color:var(--danger)">❌ ${esc(r.error)}</span>`; };
+  q("#ts").onclick = async () => { q("#m").textContent = "Testing…"; const r = await api("/settings/test", "POST"); await refresh(); q("#m").innerHTML = r.ok ? `Connected. Model replied: “${esc(r.reply)}”` : `<span style="color:var(--danger)">${esc(r.error)}</span>`; };
   q("#rm").onclick = async () => { await api("/settings", "POST", { provider: "none" }); await refresh(); d.close(); d.remove(); };
 }
 async function route() {
@@ -144,12 +144,12 @@ async function route() {
 async function homeScreen() {
   const h = await api("/home"); h.path = (await api("/progress")).path;
   $app.innerHTML = `<section class="hero"><p class="chip">10 research-backed learning modes · a panel of AI agents · live sources</p>
-   <h1>Learn anything by <span class="grad">arguing, teaching and testing</span> it with a team.</h1>
+   <h1>Learn anything by <span class="grad">arguing, teaching and testing</span> it with a team of specialists.</h1>
    <p class="muted" style="max-width:640px;font-size:17px">Pick a topic and a method. Agents research in separate source lanes, then meet you in a call where you predict, explain, argue or get quizzed, until <i>you</i> decide you understand it.</p>
-   <p class="row"><a href="#pick"><button style="padding:14px 28px;font-size:17px">Start a session →</button></a><a href="#reviews"><button class="ghost">Review ${h.due} due card${h.due === 1 ? "" : "s"}</button></a><span class="chip">🔥 ${h.streak}-day streak</span></p></section>
-   <h2>The five methods</h2><div class="grid g3">${Object.values(METHOD).map(m => `<div class="card hover" style="border-top:4px solid ${m.c}"><div style="font-size:28px">${m.ic}</div><b>${m.n}</b><div class="muted">solo or group</div></div>`).join("")}</div>
+   <p class="row"><a href="#pick"><button style="padding:14px 28px;font-size:17px">Start a session →</button></a><a href="#reviews"><button class="ghost">Review ${h.due} due card${h.due === 1 ? "" : "s"}</button></a><span class="chip">${h.streak}-day streak</span></p></section>
+   <h2>The five methods</h2><div class="grid g3">${Object.values(METHOD).map(m => `<div class="card hover" style="border-top:3px solid ${m.c}"><div class="kicker" style="color:${m.c}">Method</div><b>${m.n}</b><div class="muted">solo or group</div></div>`).join("")}</div>
    ${h.path.length ? `<h2 style="margin-top:28px">Your learning path</h2><p class="muted">Each topic is best learned by switching methods: try, teach, argue, then test. Here is your next step.</p><div class="grid g2">${h.path.map(t => `<div class="card hover"><b>${esc(t.topic)}</b> <span class="chip">${t.done} of 10 modes done</span><div class="bar" style="margin:8px 0"><i style="width:${t.mastery}%"></i></div>
-     ${t.next ? `<div class="muted">Next: <b>${esc(t.next.label)}</b>. ${esc(t.next.tagline)}</div><p><button data-path="${esc(t.topic)}|${t.next.id}">Continue →</button></p>` : '<div class="muted">All modes complete 🎓</div>'}</div>`).join("")}</div>` : ""}
+     ${t.next ? `<div class="muted">Next: <b>${esc(t.next.label)}</b>. ${esc(t.next.tagline)}</div><p><button data-path="${esc(t.topic)}|${t.next.id}">Continue →</button></p>` : '<div class="muted">All modes complete </div>'}</div>`).join("")}</div>` : ""}
    <h2 style="margin-top:28px">Recent sessions</h2>
    ${h.recent.length ? h.recent.map(r => `<a href="#${r.status === "ended" ? "minutes" : { planning: "panel", researching: "research", warmup: "warmup", live: "call" }[r.status]}/${r.id}" style="text-decoration:none;color:inherit"><div class="card hover" style="margin-bottom:8px"><b>${esc(r.title)}</b> <span class="chip">${esc(r.mode_id.replace(/_/g, " "))}</span><span class="chip">${esc(r.status)}</span></div></a>`).join("") : '<p class="muted">Nothing yet. Your first session is two clicks away.</p>'}`;
   $app.querySelectorAll("[data-path]").forEach(b => b.onclick = async () => { const [t, m] = b.dataset.path.split("|"); location.hash = "#panel/" + (await api("/sessions", "POST", { topic: t, mode_id: m })).id; });
@@ -166,7 +166,7 @@ function pickScreen() {
   <details><summary class="muted" style="cursor:pointer">Add your own sources (optional)</summary><textarea id="srcs" placeholder="One link per line, https://…">${esc(pick.sources)}</textarea></details>
   <div class="row" style="margin:22px 0 12px"><h2 style="margin:0">Pick a mode</h2><div class="seg" role="tablist"><button data-solo="solo" class="${pick.solo === "solo" ? "on" : ""}">Solo</button><button data-solo="group" class="${pick.solo === "group" ? "on" : ""}">Group</button></div></div>
   <div class="grid g2">${modes.map(m => { const me = METHOD[m.method]; return `<div class="card mode hover ${pick.mode === m.id ? "sel" : ""}" style="--mc:${me.c}" tabindex="0" role="radio" aria-checked="${pick.mode === m.id}" data-mode="${m.id}">
-    <div class="ic">${me.ic}</div><h3>${esc(m.label)}</h3><div class="muted">${me.n} · ~${m.min_minutes} min · ${m.agents.length + 0} agent${m.agents.length > 1 ? "s" : ""}</div>
+    <div class="kicker" style="color:${me.c}">${me.n}</div><h3>${esc(m.label)}</h3><div class="muted">~${m.min_minutes} min · ${m.agents.length + 0} agent${m.agents.length > 1 ? "s" : ""}</div>
     <p>${esc(m.tagline)}</p><div class="must"><b>You will:</b> ${m.learner_must.map(x => esc(x.replace(/_/g, " "))).join(" · ")}</div>
     <p class="muted" style="margin-bottom:0">${esc(m.evidence)} ${m.evidence_link ? `<a href="${esc(m.evidence_link)}" target="_blank" rel="noopener">evidence ↗</a>` : ""}</p></div>`; }).join("")}</div>
   <p style="margin-top:22px"><button id="go" style="padding:14px 28px">Meet the panel →</button> <span id="err" style="color:var(--danger)"></span></p>`;
@@ -184,7 +184,7 @@ function pickScreen() {
 // ---------- Panel builder ----------
 async function panelScreen(id) {
   const s = await api("/sessions/" + id), lanes = S.cfg.lanes, me = METHOD[s.mode.method];
-  $app.innerHTML = `${stepper(2)}<h1>Meet your panel</h1><p class="muted"><b>${esc(s.topic)}</b> · ${me.ic} ${esc(s.mode.label)}. Every researching agent gets a source lane no one else has. Swap anything you like.</p>
+  $app.innerHTML = `${stepper(2)}<h1>Meet your panel</h1><p class="muted"><b>${esc(s.topic)}</b> · ${esc(s.mode.label)}. Every researching agent gets a source lane no one else has. Swap anything you like.</p>
   <div class="grid g3">${s.agents.map((a, i) => `<div class="card agent" style="--c:${a.color}" data-i="${i}">${avatar(a, 84)}<h3 style="margin:.1em 0">${esc(a.name)}</h3><div class="muted">${esc(a.title)}${a.stance ? ` · <b>${esc(a.stance)}</b>` : ""}</div>
     <p class="muted" style="min-height:42px">${esc(S.cfg.roles[a.role].job)}</p>
     <label>Model</label><select data-f="model">${Object.entries(S.cfg.models).map(([k, m]) => `<option value="${k}" ${a.model === k ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select>
@@ -210,7 +210,7 @@ async function researchScreen(id) {
     const rs = s.agents.filter(a => a.lane), total = s.sources.length;
     $app.innerHTML = `${stepper(3)}<h1>Research in progress</h1><p class="muted">${s.live ? "Each agent is searching the live web inside its own lane." : "Demo mode: agents attach each lane's real search pages. Add an API key for real reading."} Duplicates are removed on arrival. <b>${total}</b> source${total === 1 ? "" : "s"} registered.</p>
     <div class="board">${rs.map(a => `<div class="col" style="--c:${a.color}"><div class="hd">${avatar(a, 44)}<div><b>${esc(a.name)}</b> <span class="muted">${esc(a.title)}</span><br><span class="chip">${esc(a.lane_label)}</span></div></div>
-     ${s.sources.filter(x => x.agent_id === a.id).map(linkCard).join("")}${a.status !== "done" ? '<div class="shimmer"></div><div class="shimmer"></div>' : '<div class="muted" style="margin-top:8px">✓ done</div>'}</div>`).join("")}
+     ${s.sources.filter(x => x.agent_id === a.id).map(linkCard).join("")}${a.status !== "done" ? '<div class="shimmer"></div><div class="shimmer"></div>' : '<div class="muted" style="margin-top:8px">done</div>'}</div>`).join("")}
      ${s.sources.some(x => !x.agent_id) ? `<div class="col" style="--c:#999"><b>Your uploads</b>${s.sources.filter(x => !x.agent_id).map(linkCard).join("")}</div>` : ""}</div>`;
   };
   await draw(); S.poll = setInterval(() => draw().catch(() => {}), 1200);
@@ -248,7 +248,7 @@ async function callScreen(id) {
      <div class="strip" id="strip"></div></div>
     <aside class="side"><div class="tabs" role="tablist"><button data-tab="sources">Sources</button><button data-tab="board">Idea board</button><button data-tab="log">Transcript</button><button data-tab="voices">Voices</button></div><div class="pane" id="pane"></div></aside></div>
    <div class="dock"><div id="task"></div>
-     <div class="composer"><textarea id="msg" rows="1" aria-label="Your message" placeholder="Type to interrupt, ask a question, or answer…"></textarea><button id="mic" class="ghost mic" title="Speak (voice input)">🎤</button><button id="send">Send</button></div>
+     <div class="composer"><textarea id="msg" rows="1" aria-label="Your message" placeholder="Type to interrupt, ask a question, or answer…"></textarea><button id="mic" class="ghost mic" title="Speak (voice input)">Mic</button><button id="send">Send</button></div>
      <div class="ctl" id="ctl"></div></div></div>`;
   const $ = q => $app.querySelector(q), col = a => a ? a.color : "#8b7bff", ag = i => s.agents.find(a => a.id === i);
   const logHTML = []; let lastCited = null;
@@ -261,17 +261,17 @@ async function callScreen(id) {
   }
   function drawTop() {
     const phases = s.mode.phases, i = phases.indexOf(s.phase);
-    $("#phases").innerHTML = phases.map((p, k) => `<span class="${k < i ? "past" : k === i ? "on" : ""}">${k < i ? "✓ " : ""}${esc(p.replace(/_/g, " "))}</span>`).join("");
+    $("#phases").innerHTML = phases.map((p, k) => `<span class="${k < i ? "past" : k === i ? "on" : ""}">${k < i ? "" : ""}${esc(p.replace(/_/g, " "))}</span>`).join("");
     const m = Math.max(0, Math.round((Date.now() / 1000 - C.started) / 60));
-    $("#meter").innerHTML = `${m} min · min ${s.mode.min_minutes} · $${s.budget.spent.toFixed(2)}/${s.budget.limit.toFixed(0)}${s.budget.warn ? ' <b style="color:var(--amber)">80%!</b>' : ""}`;
+    $("#meter").innerHTML = `${m} min · min ${s.mode.min_minutes} · $${s.budget.spent.toFixed(2)}/${s.budget.limit.toFixed(0)}${s.budget.warn ? ' <b style="color:#b7791f">80%!</b>' : ""}`;
   }
   function drawDock() {
-    $("#task").innerHTML = C.task ? `<div class="task"><span style="font-size:22px">✍️</span><div><b>Your turn:</b> ${esc(C.task)}<div class="muted" style="margin-top:2px">A strong answer has: ${(C.tips || []).map(t => `<span class="chip">${esc(t)}</span>`).join("")}</div></div></div>`
-      : C.closing ? '<div class="task"><span style="font-size:22px">🎉</span><div><b>This mode’s work is done.</b> Keep talking, or press <b>End call</b> for your closed-book recall.</div></div>'
-      : C.phaseDone ? '<div class="task"><span>⏭</span><div>Phase complete. Moving on…</div></div>' : "";
+    $("#task").innerHTML = C.task ? `<div class="task"><span class="dotmark"></span><div><b>Your turn:</b> ${esc(C.task)}<div class="muted" style="margin-top:2px">A strong answer has: ${(C.tips || []).map(t => `<span class="chip">${esc(t)}</span>`).join("")}</div></div></div>`
+      : C.closing ? '<div class="task"><span class="dotmark"></span><div><b>This mode’s work is done.</b> Keep talking, or press <b>End call</b> for your closed-book recall.</div></div>'
+      : C.phaseDone ? '<div class="task"><span class="dotmark"></span><div>Phase complete. Moving on…</div></div>' : "";
     $("#msg").placeholder = C.addressed ? `Ask ${ag(C.addressed).name}…` : C.task ? "Type your answer here…" : "Type to interrupt, ask a question, or answer…";
     $("#send").textContent = C.task ? "Submit answer" : "Send";
-    $("#ctl").innerHTML = `<button id="go" class="${C.playing ? "on" : ""}">${C.playing ? "⏸ Pause" : "▶ Continue"}</button><button id="hand">✋ Raise hand</button><button id="ev">🔎 Show me the evidence</button><button id="simple">💡 Explain simpler</button><button id="pin">📌 Pin</button><button id="skip">⏭ Next phase</button><button id="vo" class="${Voice.on ? "on" : ""}">${Voice.on ? "🔊 Voice on" : "🔇 Voice off"}</button><button id="end" class="danger">End call</button>`;
+    $("#ctl").innerHTML = `<button id="go" class="${C.playing ? "on" : ""}">${C.playing ? "Pause" : "▶ Continue"}</button><button id="hand">Raise hand</button><button id="ev">Show me the evidence</button><button id="simple">Explain simpler</button><button id="pin">Pin</button><button id="skip">Next phase</button><button id="vo" class="${Voice.on ? "on" : ""}">${Voice.on ? "Voice on" : "Voice off"}</button><button id="end" class="danger">End call</button>`;
     $("#go").onclick = () => { C.playing = !C.playing; if (!C.playing) { C.gen++; Voice.cancel(); } else if (!C.busy) nextTurn(); drawDock(); };
     $("#hand").onclick = () => { C.playing = false; C.gen++; Voice.cancel(); drawDock(); $("#msg").focus(); };
     $("#ev").onclick = () => interject({ action: "evidence" });
@@ -290,11 +290,11 @@ async function callScreen(id) {
         + `<p class="muted" style="margin-top:14px">All sources (${s.sources.length})</p>` + s.sources.map(linkCard).join("");
     } else if (C.tab === "board") {
       const b = C.board || {}, n = (k, c) => (b[k] || []).map(t => `<div class="note ${c}">${esc(t)}</div>`).join("");
-      p.innerHTML = `<h4 class="muted">Agreed</h4>${n("agreed", "") || '<span class="muted">…</span>'}<h4 class="muted">Disputed</h4>${n("disputed", "d") || '<span class="muted">…</span>'}<h4 class="muted">Open questions</h4>${n("open", "o") || '<span class="muted">…</span>'}<h4 class="muted">Pinned</h4>${n("pinned", "p") || '<span class="muted">Use 📌 to pin the last line.</span>'}`;
+      p.innerHTML = `<h4 class="muted">Agreed</h4>${n("agreed", "") || '<span class="muted">…</span>'}<h4 class="muted">Disputed</h4>${n("disputed", "d") || '<span class="muted">…</span>'}<h4 class="muted">Open questions</h4>${n("open", "o") || '<span class="muted">…</span>'}<h4 class="muted">Pinned</h4>${n("pinned", "p") || '<span class="muted">Use to pin the last line.</span>'}`;
     } else if (C.tab === "log") {
       p.innerHTML = `<div class="log">${logHTML.join("")}</div>`; p.scrollTop = 1e9;
     } else {
-      p.innerHTML = `<p class="muted">${Voice.neural ? "✨ Neural voices are active: one distinct natural voice per agent." : "Using your browser's voices (the neural voice service was not reachable). For the sweetest sound use Chrome/Edge and pick a “Natural” voice, or on a Mac add a Premium voice."}</p>
+      p.innerHTML = `<p class="muted">${Voice.neural ? "Neural voices are active: one distinct natural voice per agent." : "Using your browser's voices (the neural voice service was not reachable). For the sweetest sound use Chrome/Edge and pick a “Natural” voice, or on a Mac add a Premium voice."}</p>
        <label>Speed <input type="range" id="rate" min="0.8" max="1.3" step="0.05" value="${Voice.rate}"></label>
        ${s.agents.map(a => `<div class="vrow" style="--c:${a.color}">${avatar(a, 34)}<div><b>${esc(a.name)}</b>${Voice.neural ? `<div class="muted">${esc(S.cfg.roles[a.role].tts.replace("Neural", ""))}</div>` : `<select data-v="${a.id}">${Voice.browserVoices.map(v => `<option value="${esc(v.voiceURI)}" ${C.voices[a.id]?.voiceURI === v.voiceURI ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`}</div><button class="ghost" data-pv="${a.id}">▶ Preview</button></div>`).join("")}`;
       $("#rate").oninput = e => { Voice.rate = +e.target.value; localStorage.setItem("arena.rate", Voice.rate); };
@@ -421,15 +421,15 @@ async function minutesScreen(id) {
 async function reviewScreen() {
   const cards = await api("/reviews/due"); let i = 0, stage = 0, conf = null, typed = "";
   const draw = () => {
-    if (i >= cards.length) { $app.innerHTML = `<h1>Reviews</h1><div class="card">${cards.length ? "All done for today 🎉 See you tomorrow." : "No cards due. Finish a session and cards appear here on day 1, 3, 7, 14 and 30."}</div><p><a href="/api/cards/export.tsv"><button class="ghost">⬇ Export all cards (Anki)</button></a></p>`; return; }
+    if (i >= cards.length) { $app.innerHTML = `<h1>Reviews</h1><div class="card">${cards.length ? "All done for today See you tomorrow." : "No cards due. Finish a session and cards appear here on day 1, 3, 7, 14 and 30."}</div><p><a href="/api/cards/export.tsv"><button class="ghost">⬇ Export all cards (Anki)</button></a></p>`; return; }
     const c = cards[i];
     $app.innerHTML = `<h1>Reviews</h1><div class="bar"><i style="width:${100 * i / cards.length}%"></i></div><p class="muted">${i + 1} of ${cards.length} · ${esc(c.topic)} · box ${c.box}/5</p>
       <div class="card" style="font:600 24px Literata,serif;padding:30px">${esc(c.question)}</div>
       ${stage === 0 ? `<label for="ty">Try to recall first: type your answer (retrieval is what builds memory)</label><textarea id="ty"></textarea>
-        <p class="muted">How sure are you?</p><div class="row"><button class="ghost" data-c="guess">😬 Guessing</button><button class="ghost" data-c="think">🙂 Think so</button><button class="ghost" data-c="sure">😎 Sure</button></div>`
+        <p class="muted">How sure are you?</p><div class="row"><button class="ghost" data-c="guess">Guessing</button><button class="ghost" data-c="think">Think so</button><button class="ghost" data-c="sure">Sure</button></div>`
       : `<div class="card" style="margin-top:12px"><div class="muted">You wrote${conf ? " (" + conf + ")" : ""}:</div>${esc(typed) || "<i>nothing</i>"}</div>
          <div class="card" style="margin-top:10px;font:20px Literata,serif"><div class="muted">Answer</div>${esc(c.answer)}</div>
-         <p class="row"><button id="ok">✓ I knew it</button><button id="no" class="ghost">✗ I missed it</button></p>`}`;
+         <p class="row"><button id="ok">I knew it</button><button id="no" class="ghost">I missed it</button></p>`}`;
     if (stage === 0) $app.querySelectorAll("[data-c]").forEach(b => b.onclick = () => { typed = $app.querySelector("#ty").value; conf = b.dataset.c; stage = 1; draw(); });
     else { $app.querySelector("#ok").onclick = () => rate(true); $app.querySelector("#no").onclick = () => rate(false); }
   };
@@ -442,12 +442,12 @@ async function progressScreen() {
   const p = await api("/progress"), ser = p.accuracy_series, W = 520, H = 120;
   const pts = ser.map((v, k) => `${ser.length > 1 ? k * W / (ser.length - 1) : W / 2},${H - v * H / 100}`).join(" ");
   $app.innerHTML = `<h1>Progress</h1><div class="grid g3"><div class="card">Sessions finished<br><b style="font-size:34px">${p.sessions_done}</b></div><div class="card">Review streak<br><b style="font-size:34px">${p.streak}</b> day(s)</div></div>
-  <h2>Review accuracy</h2><div class="card">${ser.length ? `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Review accuracy"><polyline fill="none" stroke="#37e0c1" stroke-width="3" points="${pts}"/></svg><div class="muted">Rolling accuracy of your last 10 answers</div>` : '<span class="muted">Answer some review cards to see this.</span>'}</div>
-  <h2>How well do you know what you know?</h2><div class="grid g3">${[["guess", "😬 Guessing"], ["think", "🙂 Think so"], ["sure", "😎 Sure"]].map(([k, l]) => { const c = p.calibration[k]; return `<div class="card">${l}<br><b style="font-size:28px">${c.n ? Math.round(100 * c.ok / c.n) + "%" : "–"}</b> <span class="muted">correct of ${c.n}</span></div>`; }).join("")}</div>
+  <h2>Review accuracy</h2><div class="card">${ser.length ? `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Review accuracy"><polyline fill="none" stroke="#1e3a5f" stroke-width="3" points="${pts}"/></svg><div class="muted">Rolling accuracy of your last 10 answers</div>` : '<span class="muted">Answer some review cards to see this.</span>'}</div>
+  <h2>How well do you know what you know?</h2><div class="grid g3">${[["guess", "Guessing"], ["think", "Think so"], ["sure", "Sure"]].map(([k, l]) => { const c = p.calibration[k]; return `<div class="card">${l}<br><b style="font-size:28px">${c.n ? Math.round(100 * c.ok / c.n) + "%" : "–"}</b> <span class="muted">correct of ${c.n}</span></div>`; }).join("")}</div>
   <p class="muted">If “Sure” is lower than it should be, those misses are your most valuable lessons.</p>
-  ${p.weak.length ? `<h2>Weak spots</h2>${p.weak.map(w => `<div class="card" style="margin-bottom:8px">${w.confident ? "🎯 <b>Confident miss</b> · " : ""}<span class="muted">${esc(w.topic)}</span><br>${esc(w.question)}<div class="muted">${esc(w.answer)}</div></div>`).join("")}` : ""}
+  ${p.weak.length ? `<h2>Weak spots</h2>${p.weak.map(w => `<div class="card" style="margin-bottom:8px">${w.confident ? "<b>Confident miss</b> · " : ""}<span class="muted">${esc(w.topic)}</span><br>${esc(w.question)}<div class="muted">${esc(w.answer)}</div></div>`).join("")}` : ""}
   <h2>Topics & mode passport</h2>${p.topics.map(t => `<div class="card" style="margin-bottom:10px"><b>${esc(t.title)}</b> · mastery ${t.mastery}%<div class="bar"><i style="width:${t.mastery}%"></i></div>
-   <div style="margin-top:8px">${S.cfg.modes.map(m => `<span class="chip" style="${t.passport.includes(m.id) ? "background:var(--grad);color:#08101a;font-weight:700" : "opacity:.45"}">${METHOD[m.method].ic} ${esc(m.label)}</span>`).join("")}</div></div>`).join("") || '<p class="muted">No topics yet.</p>'}`;
+   <div style="margin-top:8px">${S.cfg.modes.map(m => `<span class="chip" style="${t.passport.includes(m.id) ? "background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700" : "opacity:.45"}">${esc(m.label)}</span>`).join("")}</div></div>`).join("") || '<p class="muted">No topics yet.</p>'}`;
 }
 
 init();
