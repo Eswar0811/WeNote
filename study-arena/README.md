@@ -14,6 +14,21 @@ Open http://localhost:8000. Tests: `python -m pytest tests`.
 
 Env vars: `ARENA_SESSION_BUDGET` (USD, default 4), `ARENA_DB` (sqlite path), `ARENA_FORCE_DEMO=1`.
 
+## No paid API? (free and local options)
+Click the pill at the top right, **Connect an AI**, and choose a provider:
+- **Ollama** (local, free, offline): install Ollama, `ollama pull llama3.1`, choose the Ollama preset. No key.
+- **Groq / OpenRouter / Gemini** free tiers: paste the free key. Limits and model names change often; check the provider's page.
+- **Anthropic Claude**: best quality, paid, includes native domain-restricted web search.
+
+Research without Anthropic uses free open sources per lane (Wikipedia, arXiv, Crossref, World Bank documents, GDELT news,
+OpenAlex with a free key) and summarises only their own abstracts. The AI just talks, grades and writes minutes.
+Those adapters were unit-tested against mocked responses; they have not been run against the live services from the build sandbox.
+With no AI at all the app still runs in scripted demo mode (and still pulls real abstracts when the network allows).
+
+## Learning features
+Interleaved learning path per topic, typed-recall reviews with confidence ratings (calibration and "confident misses"),
+task tips and a nudge for too-short answers, Anki and Markdown export.
+
 ## Voices
 One distinct neural voice per agent (Microsoft Edge online voices through the `edge-tts` package, including Indian-English
 voices). If that service is unreachable the app falls back to the best voices installed in your browser, assigned uniquely

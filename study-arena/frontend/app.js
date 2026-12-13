@@ -103,20 +103,31 @@ async function init() {
   Voice.init(); window.addEventListener("hashchange", route); route();
 }
 function setFlag() {
-  const f = document.getElementById("liveFlag");
-  f.textContent = S.cfg.live ? (S.cfg.llm_error ? "⚠ Live (API error) · settings" : "● Live: Claude + web search") : "Demo mode · add API key";
-  f.className = "flag" + (S.cfg.live && !S.cfg.llm_error ? " live" : ""); f.title = S.cfg.llm_error || "Click to set your Anthropic API key";
+  const f = document.getElementById("liveFlag"), pv = S.cfg.provider;
+  f.textContent = pv === "none" ? "Demo mode · connect an AI" : S.cfg.llm_error ? "⚠ AI error · settings" : pv === "anthropic" ? "● Claude + web search" : "● Free/local AI · open research";
+  f.className = "flag" + (pv !== "none" && !S.cfg.llm_error ? " live" : ""); f.title = S.cfg.llm_error || "Click to connect an AI provider";
 }
-function settings() {
-  const d = document.createElement("dialog"); d.style.cssText = "border:1px solid var(--line);border-radius:20px;background:#12152a;color:var(--text);max-width:520px;padding:26px";
-  d.innerHTML = `<h2>Settings</h2><p class="muted">${S.cfg.live ? "A key is set: sessions use live Claude research and discussion." : "No key: the app runs in demo mode (scripted discussion, search-page links)."} The key is stored only in a local <code>.env</code> file on the machine running this app.</p>
-   ${S.cfg.llm_error ? `<p style="color:var(--danger)">Last API error: ${esc(S.cfg.llm_error)}</p>` : ""}
-   <label for="k">Anthropic API key</label><input id="k" type="password" placeholder="sk-ant-…" autocomplete="off"><p id="m" class="muted"></p>
-   <div class="row"><button id="sv">Save key</button><button class="ghost" id="rm">Remove key</button><button class="ghost" id="cl">Close</button></div>`;
-  document.body.appendChild(d); d.showModal(); const done = async () => { S.cfg = await api("/config"); setFlag(); d.close(); d.remove(); };
-  d.querySelector("#cl").onclick = () => { d.close(); d.remove(); };
-  d.querySelector("#sv").onclick = async () => { try { await api("/settings/key", "POST", { key: d.querySelector("#k").value }); await done(); } catch (e) { d.querySelector("#m").textContent = e.message; } };
-  d.querySelector("#rm").onclick = async () => { await api("/settings/key", "DELETE"); await done(); };
+async function settings() {
+  const cur = await api("/settings"), P = cur.presets;
+  const d = document.createElement("dialog"); d.style.cssText = "border:1px solid var(--line);border-radius:20px;background:#12152a;color:var(--text);width:min(620px,94vw);padding:26px";
+  const sel = cur.provider === "anthropic" ? "anthropic" : cur.provider === "openai" ? (Object.keys(P).find(k => P[k].base_url === cur.base_url) || "custom") : "ollama";
+  d.innerHTML = `<h2>Connect an AI</h2><p class="muted">No paid API is required. Research always uses free open sources (Wikipedia, Crossref, arXiv, World Bank, GDELT news). The AI only does the talking, grading and minutes. Keys are saved in a local <code>.env</code> file on the machine running the app.</p>
+   <label for="pv">Provider</label><select id="pv"><option value="anthropic">Anthropic Claude (paid; native web search)</option>${Object.entries(P).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("")}</select>
+   <div id="oa"><label for="bu">Base URL</label><input id="bu"><label for="md">Model name <span class="muted">(provider model names change: check their docs)</span></label><input id="md"></div>
+   <label for="k">API key <span class="muted" id="kh"></span></label><input id="k" type="password" autocomplete="off" placeholder="${cur.has_key ? "saved: leave blank to keep" : "paste key"}">
+   <label for="ox">OpenAlex key <span class="muted">(optional, free, adds more papers)</span></label><input id="ox" type="password" autocomplete="off" placeholder="${cur.has_openalex ? "saved" : "optional"}">
+   <p id="m" class="muted">${cur.error ? "Last error: " + esc(cur.error) : ""}</p>
+   <div class="row"><button id="sv">Save</button><button class="ghost" id="ts">Test connection</button><button class="ghost" id="rm">Disconnect (demo mode)</button><button class="ghost" id="cl">Close</button></div>`;
+  document.body.appendChild(d); d.showModal();
+  const q = x => d.querySelector(x), fill = () => { const v = q("#pv").value, p = P[v]; q("#oa").style.display = v === "anthropic" ? "none" : ""; if (p) { q("#bu").value = p.base_url; q("#md").value = p.model; }
+    if (v !== "anthropic" && v === sel && cur.base_url) { q("#bu").value = cur.base_url; q("#md").value = cur.model; }
+    q("#kh").textContent = v === "ollama" ? "(not needed for local Ollama)" : v === "anthropic" ? "(sk-ant-…)" : ""; };
+  q("#pv").value = sel; fill(); q("#pv").onchange = () => { q("#bu").value = ""; fill(); };
+  const refresh = async () => { S.cfg = await api("/config"); setFlag(); };
+  q("#cl").onclick = () => { d.close(); d.remove(); };
+  q("#sv").onclick = async () => { try { await api("/settings", "POST", { provider: q("#pv").value, base_url: q("#bu").value, model: q("#md").value, key: q("#k").value, openalex: q("#ox").value }); await refresh(); q("#m").textContent = "Saved. Press Test connection."; } catch (e) { q("#m").textContent = e.message; } };
+  q("#ts").onclick = async () => { q("#m").textContent = "Testing…"; const r = await api("/settings/test", "POST"); await refresh(); q("#m").innerHTML = r.ok ? `✅ Connected. Model replied: “${esc(r.reply)}”` : `<span style="color:var(--danger)">❌ ${esc(r.error)}</span>`; };
+  q("#rm").onclick = async () => { await api("/settings", "POST", { provider: "none" }); await refresh(); d.close(); d.remove(); };
 }
 async function route() {
   stop(); document.body.classList.remove("call");
@@ -131,14 +142,17 @@ async function route() {
 
 // ---------- Home ----------
 async function homeScreen() {
-  const h = await api("/home");
+  const h = await api("/home"); h.path = (await api("/progress")).path;
   $app.innerHTML = `<section class="hero"><p class="chip">10 research-backed learning modes · a panel of AI agents · live sources</p>
    <h1>Learn anything by <span class="grad">arguing, teaching and testing</span> it with a team.</h1>
    <p class="muted" style="max-width:640px;font-size:17px">Pick a topic and a method. Agents research in separate source lanes, then meet you in a call where you predict, explain, argue or get quizzed, until <i>you</i> decide you understand it.</p>
    <p class="row"><a href="#pick"><button style="padding:14px 28px;font-size:17px">Start a session →</button></a><a href="#reviews"><button class="ghost">Review ${h.due} due card${h.due === 1 ? "" : "s"}</button></a><span class="chip">🔥 ${h.streak}-day streak</span></p></section>
    <h2>The five methods</h2><div class="grid g3">${Object.values(METHOD).map(m => `<div class="card hover" style="border-top:4px solid ${m.c}"><div style="font-size:28px">${m.ic}</div><b>${m.n}</b><div class="muted">solo or group</div></div>`).join("")}</div>
+   ${h.path.length ? `<h2 style="margin-top:28px">Your learning path</h2><p class="muted">Each topic is best learned by switching methods: try, teach, argue, then test. Here is your next step.</p><div class="grid g2">${h.path.map(t => `<div class="card hover"><b>${esc(t.topic)}</b> <span class="chip">${t.done} of 10 modes done</span><div class="bar" style="margin:8px 0"><i style="width:${t.mastery}%"></i></div>
+     ${t.next ? `<div class="muted">Next: <b>${esc(t.next.label)}</b>. ${esc(t.next.tagline)}</div><p><button data-path="${esc(t.topic)}|${t.next.id}">Continue →</button></p>` : '<div class="muted">All modes complete 🎓</div>'}</div>`).join("")}</div>` : ""}
    <h2 style="margin-top:28px">Recent sessions</h2>
    ${h.recent.length ? h.recent.map(r => `<a href="#${r.status === "ended" ? "minutes" : { planning: "panel", researching: "research", warmup: "warmup", live: "call" }[r.status]}/${r.id}" style="text-decoration:none;color:inherit"><div class="card hover" style="margin-bottom:8px"><b>${esc(r.title)}</b> <span class="chip">${esc(r.mode_id.replace(/_/g, " "))}</span><span class="chip">${esc(r.status)}</span></div></a>`).join("") : '<p class="muted">Nothing yet. Your first session is two clicks away.</p>'}`;
+  $app.querySelectorAll("[data-path]").forEach(b => b.onclick = async () => { const [t, m] = b.dataset.path.split("|"); location.hash = "#panel/" + (await api("/sessions", "POST", { topic: t, mode_id: m })).id; });
 }
 
 // ---------- Topic and mode picker ----------
@@ -252,7 +266,7 @@ async function callScreen(id) {
     $("#meter").innerHTML = `${m} min · min ${s.mode.min_minutes} · $${s.budget.spent.toFixed(2)}/${s.budget.limit.toFixed(0)}${s.budget.warn ? ' <b style="color:var(--amber)">80%!</b>' : ""}`;
   }
   function drawDock() {
-    $("#task").innerHTML = C.task ? `<div class="task"><span style="font-size:22px">✍️</span><div><b>Your turn:</b> ${esc(C.task)}</div></div>`
+    $("#task").innerHTML = C.task ? `<div class="task"><span style="font-size:22px">✍️</span><div><b>Your turn:</b> ${esc(C.task)}<div class="muted" style="margin-top:2px">A strong answer has: ${(C.tips || []).map(t => `<span class="chip">${esc(t)}</span>`).join("")}</div></div></div>`
       : C.closing ? '<div class="task"><span style="font-size:22px">🎉</span><div><b>This mode’s work is done.</b> Keep talking, or press <b>End call</b> for your closed-book recall.</div></div>'
       : C.phaseDone ? '<div class="task"><span>⏭</span><div>Phase complete. Moving on…</div></div>' : "";
     $("#msg").placeholder = C.addressed ? `Ask ${ag(C.addressed).name}…` : C.task ? "Type your answer here…" : "Type to interrupt, ask a question, or answer…";
@@ -314,7 +328,7 @@ async function callScreen(id) {
     finally { C.busy = false; }
   }
   async function handle(r, gen) {
-    s = r.session; C.board = r.board; C.task = r.task; C.closing = r.closing_offer; C.phaseDone = r.phase_done;
+    s = r.session; C.board = r.board; C.task = r.task; C.tips = r.tips || []; C.closing = r.closing_offer; C.phaseDone = r.phase_done;
     if (r.phase_changed) confettiSmall();
     drawTop(); drawDock();
     if (r.turn) {
@@ -399,23 +413,27 @@ async function minutesScreen(id) {
   ${m.unsourced_claims?.length ? `<h2>Claims without a registered source</h2><ul>${list(m.unsourced_claims)}</ul>` : ""}
   <h2>Sources</h2>${Object.entries(m.sources_by_agent).map(([n, xs]) => `<h3>${esc(n)}</h3><ul>${xs.map(x => `<li><a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.title)}</a> <span class="muted">${esc(x.site)}</span></li>`).join("")}</ul>`).join("")}
   <p><b>${m.cards_created}</b> review cards are scheduled for 1, 3, 7, 14 and 30 days.</p>
-  <p>${m.next_mode ? `<button id="again">Run it again as “${esc(m.next_mode.label)}” →</button> ` : ""}<a href="#home"><button class="ghost">Home</button></a></p></div>`;
+  <p>${m.next_mode ? `<button id="again">Run it again as “${esc(m.next_mode.label)}” →</button> ` : ""}<a href="/api/sessions/${id}/export.md"><button class="ghost">⬇ Notes (.md)</button></a> <a href="/api/cards/export.tsv?session_id=${id}"><button class="ghost">⬇ Cards for Anki</button></a> <a href="#home"><button class="ghost">Home</button></a></p></div>`;
   if (m.next_mode) $app.querySelector("#again").onclick = async () => { location.hash = "#panel/" + (await api("/sessions", "POST", { topic: s.topic, mode_id: m.next_mode.id })).id; };
 }
 
-// ---------- Reviews ----------
+// ---------- Reviews: type your answer, rate confidence, then check ----------
 async function reviewScreen() {
-  const cards = await api("/reviews/due"); let i = 0, shown = false;
+  const cards = await api("/reviews/due"); let i = 0, stage = 0, conf = null, typed = "";
   const draw = () => {
-    if (i >= cards.length) { $app.innerHTML = `<h1>Reviews</h1><div class="card">${cards.length ? "All done for today 🎉 See you tomorrow." : "No cards due. Finish a session and cards appear here on day 1, 3, 7, 14 and 30."}</div>`; return; }
+    if (i >= cards.length) { $app.innerHTML = `<h1>Reviews</h1><div class="card">${cards.length ? "All done for today 🎉 See you tomorrow." : "No cards due. Finish a session and cards appear here on day 1, 3, 7, 14 and 30."}</div><p><a href="/api/cards/export.tsv"><button class="ghost">⬇ Export all cards (Anki)</button></a></p>`; return; }
     const c = cards[i];
     $app.innerHTML = `<h1>Reviews</h1><div class="bar"><i style="width:${100 * i / cards.length}%"></i></div><p class="muted">${i + 1} of ${cards.length} · ${esc(c.topic)} · box ${c.box}/5</p>
       <div class="card" style="font:600 24px Literata,serif;padding:30px">${esc(c.question)}</div>
-      ${shown ? `<div class="card" style="margin-top:12px;font:20px Literata,serif">${esc(c.answer)}</div><p class="row"><button id="ok">✓ I knew it</button><button id="no" class="ghost">✗ I missed it</button></p>` : `<p><button id="show">Show answer</button></p>`}`;
-    if (shown) { $app.querySelector("#ok").onclick = () => rate(true); $app.querySelector("#no").onclick = () => rate(false); }
-    else $app.querySelector("#show").onclick = () => { shown = true; draw(); };
+      ${stage === 0 ? `<label for="ty">Try to recall first: type your answer (retrieval is what builds memory)</label><textarea id="ty"></textarea>
+        <p class="muted">How sure are you?</p><div class="row"><button class="ghost" data-c="guess">😬 Guessing</button><button class="ghost" data-c="think">🙂 Think so</button><button class="ghost" data-c="sure">😎 Sure</button></div>`
+      : `<div class="card" style="margin-top:12px"><div class="muted">You wrote${conf ? " (" + conf + ")" : ""}:</div>${esc(typed) || "<i>nothing</i>"}</div>
+         <div class="card" style="margin-top:10px;font:20px Literata,serif"><div class="muted">Answer</div>${esc(c.answer)}</div>
+         <p class="row"><button id="ok">✓ I knew it</button><button id="no" class="ghost">✗ I missed it</button></p>`}`;
+    if (stage === 0) $app.querySelectorAll("[data-c]").forEach(b => b.onclick = () => { typed = $app.querySelector("#ty").value; conf = b.dataset.c; stage = 1; draw(); });
+    else { $app.querySelector("#ok").onclick = () => rate(true); $app.querySelector("#no").onclick = () => rate(false); }
   };
-  const rate = async ok => { await api(`/cards/${cards[i].id}/answer`, "POST", { correct: ok }); i++; shown = false; draw(); };
+  const rate = async ok => { await api(`/cards/${cards[i].id}/answer`, "POST", { correct: ok, confidence: conf, typed }); i++; stage = 0; conf = null; typed = ""; draw(); };
   draw();
 }
 
@@ -425,6 +443,9 @@ async function progressScreen() {
   const pts = ser.map((v, k) => `${ser.length > 1 ? k * W / (ser.length - 1) : W / 2},${H - v * H / 100}`).join(" ");
   $app.innerHTML = `<h1>Progress</h1><div class="grid g3"><div class="card">Sessions finished<br><b style="font-size:34px">${p.sessions_done}</b></div><div class="card">Review streak<br><b style="font-size:34px">${p.streak}</b> day(s)</div></div>
   <h2>Review accuracy</h2><div class="card">${ser.length ? `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Review accuracy"><polyline fill="none" stroke="#37e0c1" stroke-width="3" points="${pts}"/></svg><div class="muted">Rolling accuracy of your last 10 answers</div>` : '<span class="muted">Answer some review cards to see this.</span>'}</div>
+  <h2>How well do you know what you know?</h2><div class="grid g3">${[["guess", "😬 Guessing"], ["think", "🙂 Think so"], ["sure", "😎 Sure"]].map(([k, l]) => { const c = p.calibration[k]; return `<div class="card">${l}<br><b style="font-size:28px">${c.n ? Math.round(100 * c.ok / c.n) + "%" : "–"}</b> <span class="muted">correct of ${c.n}</span></div>`; }).join("")}</div>
+  <p class="muted">If “Sure” is lower than it should be, those misses are your most valuable lessons.</p>
+  ${p.weak.length ? `<h2>Weak spots</h2>${p.weak.map(w => `<div class="card" style="margin-bottom:8px">${w.confident ? "🎯 <b>Confident miss</b> · " : ""}<span class="muted">${esc(w.topic)}</span><br>${esc(w.question)}<div class="muted">${esc(w.answer)}</div></div>`).join("")}` : ""}
   <h2>Topics & mode passport</h2>${p.topics.map(t => `<div class="card" style="margin-bottom:10px"><b>${esc(t.title)}</b> · mastery ${t.mastery}%<div class="bar"><i style="width:${t.mastery}%"></i></div>
    <div style="margin-top:8px">${S.cfg.modes.map(m => `<span class="chip" style="${t.passport.includes(m.id) ? "background:var(--grad);color:#08101a;font-weight:700" : "opacity:.45"}">${METHOD[m.method].ic} ${esc(m.label)}</span>`).join("")}</div></div>`).join("") || '<p class="muted">No topics yet.</p>'}`;
 }

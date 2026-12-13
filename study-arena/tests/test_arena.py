@@ -1,5 +1,6 @@
 import os, time
 os.environ["ARENA_FORCE_DEMO"] = "1"
+os.environ["ARENA_OFFLINE"] = "1"
 import pytest
 from fastapi.testclient import TestClient
 from backend import db, registry
@@ -149,3 +150,78 @@ def test_solo_panel_without_chair_saves(client):
     assert client.put(f"/api/sessions/{s['id']}/panel", json={"agents": agents}).status_code == 200
     g = client.post("/api/sessions", json={"topic": "t", "mode_id": "tbl_group"}).json()
     assert client.put(f"/api/sessions/{g['id']}/panel", json={"agents": [{"role": "coach", "lane": "news"}]}).status_code == 400
+
+
+# ---------- free / local provider and open research ----------
+def test_open_research_adapters_parse_real_shapes(monkeypatch):
+    from backend import openresearch as o
+    class R:
+        def __init__(s, j=None, t=""): s._j, s.text = j, t
+        def json(s): return s._j
+    monkeypatch.delenv("ARENA_OFFLINE", raising=False)
+    def fake(url, params=None, timeout=8):
+        if "wikipedia" in url:
+            return R({"query": {"pages": {"1": {"index": 1, "title": "Tariff", "fullurl": "https://en.wikipedia.org/wiki/Tariff", "extract": "A tariff is a tax. It raises prices."}}}})
+        if "crossref" in url:
+            return R({"message": {"items": [{"title": ["Who pays?"], "URL": "https://doi.org/10.1/x", "abstract": "<jats:p>Importers pay.</jats:p>", "issued": {"date-parts": [[2019]]}}]}})
+        if "arxiv" in url:
+            return R(t='<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/1</id><title>Trade war</title><summary>We study tariffs.</summary><published>2020-01-01</published></entry></feed>')
+        if "gdelt" in url:
+            return R({"articles": [{"url": "https://news.example/a", "title": "Tariffs rise", "domain": "news.example", "seendate": "20261201T000000Z"}]})
+        if "worldbank" in url:
+            return R({"documents": {"d1": {"display_title": "Trade report", "url": "https://wb.example/r", "docdt": "2018-01-01", "abstracts": {"cdata!": "Trade matters."}}, "facets": {}}})
+        raise AssertionError(url)
+    monkeypatch.setattr(o, "_get", fake)
+    for lane in ("teaching", "journals", "working_papers", "news", "official_data", "policy"):
+        r = o.search(lane, "tariffs")
+        assert r and r[0]["url"].startswith("http") and r[0]["title"], lane
+    assert o.search("journals", "t")[0]["takeaway"] == "Importers pay."      # tags stripped, text is the source's own
+    monkeypatch.setattr(o, "_get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    assert o.search("news", "t") == []                                        # network failure never raises
+
+
+def test_openai_compatible_provider(monkeypatch, tmp_path):
+    from backend import llm
+    monkeypatch.delenv("ARENA_FORCE_DEMO", raising=False)
+    monkeypatch.setattr(llm, "ENV_PATH", str(tmp_path / ".env"))
+    llm.save_settings("ollama", "http://localhost:11434/v1/", "llama3.1")
+    assert llm.provider() == "openai" and llm.live()
+    seen = {}
+    class Resp:
+        status_code = 200
+        def json(self): return {"choices": [{"message": {"content": "<think>x</think>Hello there"}}]}
+    def post(url, json=None, headers=None, timeout=None):
+        seen.update(url=url, body=json); return Resp()
+    monkeypatch.setattr(llm.httpx, "post", post)
+    text, cost = llm.complete("sonnet", "sys", [{"role": "user", "content": "hi"}], 50)
+    assert text == "Hello there" and cost == 0 and seen["url"] == "http://localhost:11434/v1/chat/completions"
+    assert seen["body"]["model"] == "llama3.1" and seen["body"]["messages"][0]["role"] == "system"
+    llm.clear_all(); monkeypatch.setenv("ARENA_FORCE_DEMO", "1")
+    assert not llm.live()
+
+
+def test_short_answer_nudged_once_then_accepted(client):
+    s = client.post("/api/sessions", json={"topic": "t", "mode_id": "teach_solo"}).json(); sid = s["id"]
+    client.post(f"/api/sessions/{sid}/research"); time.sleep(0.8); client.post(f"/api/sessions/{sid}/live")
+    for _ in range(6):
+        r = client.post(f"/api/sessions/{sid}/turn", json={}).json()
+        if r["task"]: break
+    beat = r["beat"]
+    r1 = client.post(f"/api/sessions/{sid}/turn", json={"user_text": "ok"}).json()
+    assert r1["beat"] == beat and r1["task"] and r1["tips"]                  # not accepted, task still open
+    r2 = client.post(f"/api/sessions/{sid}/turn", json={"user_text": "ok"}).json()
+    assert r2["beat"] > beat or r2["task"] != r1["task"] or r2["turn"]      # second attempt goes through
+
+
+def test_confidence_calibration_weak_spots_export_and_path(client):
+    sid = full_flow(client, "teach_solo")
+    db.execute("UPDATE cards SET due_at=0")
+    cards = client.get("/api/reviews/due").json()
+    client.post(f"/api/cards/{cards[0]['id']}/answer", json={"correct": False, "confidence": "sure", "typed": "my try"})
+    client.post(f"/api/cards/{cards[1]['id']}/answer", json={"correct": True, "confidence": "guess"})
+    p = client.get("/api/progress").json()
+    assert p["calibration"]["sure"] == {"n": 1, "ok": 0} and p["calibration"]["guess"]["ok"] == 1
+    assert p["weak"] and p["weak"][0]["confident"]
+    assert p["path"][0]["next"]["id"] != "teach_solo"                        # the mode just done is skipped
+    md = client.get(f"/api/sessions/{sid}/export.md"); assert md.status_code == 200 and "## Summary" in md.text
+    tsv = client.get("/api/cards/export.tsv"); assert "\t" in tsv.text

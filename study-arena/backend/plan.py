@@ -249,3 +249,19 @@ def beats_for(session):
             a = pick(b["who"])
             out.append({**b, "agent_id": a["id"]})
     return out
+
+
+TIPS = {   # what a good answer contains: shown under each learner task
+    "attempt": ["State your assumptions", "Predict who gains and who loses", "Say why"],
+    "teach1": ["Plain words, no jargon", "One concrete example", "Say why it matters"],
+    "case_for": ["A clear claim", "A reason or mechanism", "A piece of evidence [S#]"],
+    "case_against": ["A clear claim", "A reason or mechanism", "A piece of evidence [S#]"],
+    "position": ["One sentence", "Your confidence 0-100%"],
+    "consensus": ["What everyone can accept", "What is still disputed", "Evidence you rely on"],
+    "predict": ["Commit to a guess", "Say why you expect it"],
+    "question": ["Ask why or how, not yes/no"],
+    "summary": ["2-3 lines", "Main idea + one supporting point"],
+    "apply": ["A recommendation", "Because of idea X", "Cite a source", "Name one risk"],
+    "q1": ["Closed book: answer from memory"], "q2": ["Closed book: answer from memory"], "q3": ["Closed book: answer from memory"],
+}
+DEFAULT_TIPS = ["A claim", "A reason", "An example or source"]

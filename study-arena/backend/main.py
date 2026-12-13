@@ -43,12 +43,22 @@ class KeyIn(BaseModel):
     key: str
 
 
+class SettingsIn(BaseModel):
+    provider: str
+    base_url: str = ""
+    model: str = ""
+    key: str = ""
+    openalex: str = ""
+
+
 class Commit(BaseModel):
     cand: dict
 
 
 class Answer(BaseModel):
     correct: bool
+    confidence: str | None = None
+    typed: str = ""
 
 
 def need(sid):
@@ -60,7 +70,7 @@ def need(sid):
 
 @app.get("/api/config")
 def config():
-    return {"live": llm.live(), "llm_error": llm.last_error, "modes": MODES, "lanes": LANES, "models": MODELS,
+    return {"live": llm.live(), "llm_error": llm.last_error, "provider": llm.provider(), "modes": MODES, "lanes": LANES, "models": MODELS,
             "roles": {k: {**v, "key": k, "tts": TTS[k][0]} for k, v in ROLES.items()}}
 
 
@@ -149,22 +159,48 @@ def commit(sid: int, body: Commit):
         raise HTTPException(409, str(e))
 
 
-@app.post("/api/settings/key")
-def set_key(body: KeyIn):
-    if not body.key.strip().startswith("sk-"):
-        raise HTTPException(400, "That does not look like an Anthropic API key (it should start with sk-).")
-    llm.save_key(body.key)
-    return {"live": llm.live()}
+@app.get("/api/settings")
+def get_settings():
+    return {**llm.settings(), "live": llm.live(), "error": llm.last_error}
 
 
-@app.delete("/api/settings/key")
-def del_key():
-    os.environ.pop("ANTHROPIC_API_KEY", None)
-    p = os.path.join(os.path.dirname(__file__), "..", ".env")
-    if os.path.exists(p):
-        os.remove(p)
-    llm._client = None
-    return {"live": llm.live()}
+@app.post("/api/settings")
+def put_settings(body: SettingsIn):
+    if body.provider == "none":
+        llm.clear_all()
+    elif body.provider == "anthropic":
+        if not (body.key.strip() or os.environ.get("ANTHROPIC_API_KEY")):
+            raise HTTPException(400, "Paste your Anthropic API key (starts with sk-ant-).")
+        llm.save_settings("anthropic", key=body.key, openalex=body.openalex)
+    else:
+        if not body.base_url.strip() or not body.model.strip():
+            raise HTTPException(400, "Base URL and model name are required.")
+        llm.save_settings(body.provider, body.base_url, body.model, body.key, body.openalex)
+    return {"live": llm.live(), "provider": llm.provider()}
+
+
+@app.post("/api/settings/test")
+def test_settings():
+    try:
+        text, _ = llm.complete("haiku", "Reply with one word.", [{"role": "user", "content": "Say: ready"}], 20)
+        llm.last_error = None
+        return {"ok": True, "reply": text[:80]}
+    except Exception as e:
+        llm.last_error = str(e)[:300]
+        return {"ok": False, "error": llm.last_error}
+
+
+@app.get("/api/sessions/{sid}/export.md")
+def export_md(sid: int):
+    need(sid)
+    return Response(engine.export_markdown(sid), media_type="text/markdown",
+                    headers={"Content-Disposition": f'attachment; filename="study-arena-{sid}.md"'})
+
+
+@app.get("/api/cards/export.tsv")
+def export_cards(session_id: int | None = None):
+    return Response(engine.export_cards_tsv(session_id), media_type="text/tab-separated-values",
+                    headers={"Content-Disposition": 'attachment; filename="study-arena-cards.tsv"'})
 
 
 @app.post("/api/sessions/{sid}/phase/next")
@@ -203,7 +239,7 @@ def due():
 @app.post("/api/cards/{cid}/answer")
 def card_answer(cid: int, body: Answer):
     try:
-        return engine.answer_card(cid, body.correct)
+        return engine.answer_card(cid, body.correct, body.confidence, body.typed)
     except KeyError:
         raise HTTPException(404, "no such card")
 

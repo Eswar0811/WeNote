@@ -4,7 +4,7 @@ import re
 import threading
 import time
 
-from . import db, demo, llm, plan, registry
+from . import db, demo, llm, openresearch, plan, registry
 from .catalog import LANES, MODE_BY_ID, MODELS, PHASE_TEXT, REVIEW_DAYS, ROLES, RULES
 
 AGENT_TURNS_BEFORE_USER = 5   # director must hand the learner the floor this often
@@ -144,13 +144,22 @@ def _research_agent(sid, a, topic, sub_question):
     db.execute("UPDATE agents SET status='searching' WHERE id=?", (a["id"],))
     lane = LANES[a["lane"]]
     found, brief, position = [], "", ""
-    if llm.live() and not over_budget(sid):
+    if llm.provider() == "anthropic" and not over_budget(sid):
         try:
             found, brief, position = _research_live(sid, a, topic, sub_question, lane)
         except Exception as e:
             llm.last_error = str(e)
-            brief = f"(live research failed: {e}; using demo links)"
+            brief = f"(live research failed: {e})"
             found = []
+    if not found:      # free path: real abstracts from open scholarly/news APIs (also used by local / free models)
+        found = openresearch.search(a["lane"], topic)
+        if found:
+            brief, position = openresearch.extractive_brief(a["name"], a["title"], sub_question, found)
+            if llm.provider() == "openai":
+                try:
+                    brief, position = _summarise_open(sid, a, topic, sub_question, found, brief, position)
+                except Exception as e:
+                    llm.last_error = str(e)
     if not found:
         found = demo.sources_for(topic, lane["label"], lane["domains"], a["name"])
         b = demo.brief({**a, "role": a["title"]}, topic, sub_question, found)
@@ -164,6 +173,16 @@ def _research_agent(sid, a, topic, sub_question):
         if ok:
             accepted += 1
     db.execute("UPDATE agents SET status='done', brief=?, position=? WHERE id=?", (brief, position, a["id"]))
+
+
+def _summarise_open(sid, a, topic, sub_question, found, brief, position):
+    """A local/free model writes the agent's brief and position from the real abstracts (and only those)."""
+    src = "\n".join(f"- {x['title']}: {x['takeaway']}" for x in found[:6])
+    text, _ = llm.complete("sonnet", f"You are {a['name']}, the {a['title']}. {RULES}",
+                           [{"role": "user", "content": f"Topic: {topic}\nSub-question: {sub_question}\nSources (use ONLY these):\n{src}\n"
+                             'Reply ONLY with JSON {"brief":"about 120 words on what the sources say","position":"one sentence position you take into the call"}'}], 500)
+    d = llm.parse_json(text, {}) or {}
+    return d.get("brief") or brief, d.get("position") or position
 
 
 def _research_live(sid, a, topic, sub_question, lane):
@@ -344,9 +363,10 @@ def _kind(a, text):
 def _response(sid, turn_row=None, phase_changed=False):
     s, beats, p = _ctx(sid)
     last_phase = s["phase_idx"] >= len(s["mode"]["phases"]) - 1
-    task = None
+    task, tips = None, []
     if p < len(beats) and beats[p].get("learner"):
         task = beats[p]["task"].format_map(_Fmt(topic=s["topic"]))
+        tips = plan.TIPS.get(beats[p].get("key"), plan.DEFAULT_TIPS)
     closing = last_phase and p >= len(beats)
     since_user = 0
     for x in reversed(_turns(sid)):
@@ -354,7 +374,7 @@ def _response(sid, turn_row=None, phase_changed=False):
             break
         since_user += 1
     floor = "user" if (task or closing or since_user >= AGENT_TURNS_BEFORE_USER) else None
-    return {"turn": _turn_view(turn_row, s) if turn_row else None, "floor": floor, "task": task,
+    return {"turn": _turn_view(turn_row, s) if turn_row else None, "floor": floor, "task": task, "tips": tips,
             "beat": p, "beats": len(beats), "phase_changed": phase_changed, "phase_done": p >= len(beats) and not last_phase,
             "closing_offer": closing, "board": idea_board(sid), "session": s}
 
@@ -398,6 +418,12 @@ def take_turn(sid, user_text=None, addressed=None, action=None):
     if user_text:
         add_turn(sid, "user", user_text, kind="user", phase=s["phase"])
         cur = beats[p] if p < len(beats) else None
+        if cur and cur.get("learner") and not addressed and len(user_text.split()) < 5 and s["extra"].get("nudged") != [s["phase_idx"], p]:
+            set_extra(sid, nudged=[s["phase_idx"], p])   # too short to learn from: ask once for more, then accept
+            a = next((x for x in s["agents"] if x["role"] in ("coach", "tutor", "chair", "novice")), s["agents"][0])
+            t = add_turn(sid, "agent", f"Could you say a bit more, {user_text.strip()[:30] or 'friend'}? Aim for a full sentence or two with a reason. "
+                         "Answers you produce yourself are what make this stick.", a["id"], [], "say", s["phase"])
+            return _response(sid, t)
         if cur and cur.get("learner") and not addressed:
             set_extra(sid, beat=p + 1)       # the learner completed the task: go on with the script
         else:                                  # an interruption or a question: reply directly, script waits
@@ -560,13 +586,13 @@ def due_cards(limit=20):
                     "WHERE c.due_at<=? ORDER BY c.due_at LIMIT ?", (db.now(), limit))
 
 
-def answer_card(card_id, correct):
+def answer_card(card_id, correct, confidence=None, typed=""):
     c = db.one("SELECT * FROM cards WHERE id=?", (card_id,))
     if not c:
         raise KeyError(card_id)
     box = min(5, c["box"] + 1) if correct else 1
     hist = db.jl(c["history"], [])
-    hist.append({"t": db.now(), "ok": bool(correct)})
+    hist.append({"t": db.now(), "ok": bool(correct), "conf": confidence, "typed": (typed or "")[:300]})
     db.execute("UPDATE cards SET box=?, due_at=?, history=? WHERE id=?",
                (box, db.now() + REVIEW_DAYS[box] * DAY, json.dumps(hist), card_id))
     _update_mastery(c["topic_id"])
@@ -611,6 +637,57 @@ def progress():
     acc.sort(key=lambda x: x["t"])
     series = [round(100 * sum(x["ok"] for x in acc[max(0, i - 9): i + 1]) / len(acc[max(0, i - 9): i + 1]))
               for i in range(len(acc))]
-    return {"topics": [{**t, "passport": sorted(modes_used.get(t["id"], []))} for t in topics],
+    calib = {k: {"n": 0, "ok": 0} for k in ("guess", "think", "sure")}
+    for x in acc:
+        if x.get("conf") in calib:
+            calib[x["conf"]]["n"] += 1
+            calib[x["conf"]]["ok"] += int(x["ok"])
+    return {"calibration": calib, "weak": weak_spots(), "path": learning_path(),
+            "topics": [{**t, "passport": sorted(modes_used.get(t["id"], []))} for t in topics],
             "accuracy_series": series, "streak": streak(),
             "sessions_done": db.one("SELECT COUNT(*) n FROM sessions WHERE status='ended'")["n"]}
+
+
+PATH = ["struggle_solo", "teach_solo", "controversy_solo", "reciprocal_solo", "tbl_solo", "rival_group", "jigsaw_group", "controversy_group", "reciprocal_group", "tbl_group"]
+
+
+def learning_path():
+    """For each topic: the next mode in an interleaved order (try first, then teach, argue, ...) that has not been used yet."""
+    out = []
+    for t in db.query("SELECT * FROM topics ORDER BY id DESC LIMIT 8"):
+        used = {r["mode_id"] for r in db.query("SELECT mode_id FROM sessions WHERE topic_id=? AND status='ended'", (t["id"],))}
+        nxt = next((m for m in PATH if m not in used), None)
+        out.append({"topic": t["title"], "mastery": t["mastery"], "done": len(used),
+                    "next": {"id": nxt, "label": MODE_BY_ID[nxt]["label"], "tagline": MODE_BY_ID[nxt]["tagline"]} if nxt else None})
+    return out
+
+
+def weak_spots(limit=6):
+    """Cards the learner missed, with the confident misses first (hypercorrection: the most valuable errors)."""
+    rows = []
+    for c in db.query("SELECT c.*, t.title AS topic FROM cards c JOIN topics t ON t.id=c.topic_id"):
+        h = db.jl(c["history"], [])
+        if h and not h[-1]["ok"]:
+            rows.append({"topic": c["topic"], "question": c["question"], "answer": c["answer"],
+                         "confident": h[-1].get("conf") == "sure"})
+    rows.sort(key=lambda r: not r["confident"])
+    return rows[:limit]
+
+
+def export_markdown(sid):
+    s = full_session(sid)
+    m = s["minutes"] or {}
+    L = [f"# {s['topic']}: {s['mode']['label']}", "", "## Summary"] + [f"{i + 1}. {x}" for i, x in enumerate(m.get("summary", []))]
+    L += ["", "## Agreed"] + [f"- {x}" for x in m.get("agreed", [])] + ["", "## Disputed"] + [f"- {x}" for x in m.get("disputed", [])]
+    L += ["", "## Your verdict", m.get("verdict") or "_not written_", "", "## Sources"]
+    for name, xs in (m.get("sources_by_agent") or {}).items():
+        L.append(f"### {name}")
+        L += [f"- [{x['title']}]({x['url']}) ({x['site']})" for x in xs]
+    L += ["", "## Review cards"] + [f"- **Q:** {c['question']}  \n  **A:** {c['answer']}" for c in db.query("SELECT question,answer FROM cards WHERE session_id=?", (sid,))]
+    return "\n".join(L)
+
+
+def export_cards_tsv(sid=None):
+    rows = db.query("SELECT question,answer FROM cards" + (" WHERE session_id=?" if sid else ""), (sid,) if sid else ())
+    clean = lambda x: (x or "").replace("\t", " ").replace("\n", " ")
+    return "\n".join(f"{clean(r['question'])}\t{clean(r['answer'])}" for r in rows)
