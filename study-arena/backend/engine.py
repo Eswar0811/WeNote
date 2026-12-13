@@ -1,0 +1,521 @@
+"""Orchestrator: sessions, panel, research jobs, turn manager, minutes, spaced review."""
+import json
+import re
+import threading
+import time
+
+from . import db, demo, llm, registry
+from .catalog import LANES, MODE_BY_ID, MODELS, PHASE_TEXT, REVIEW_DAYS, ROLES, RULES
+
+AGENT_TURNS_BEFORE_USER = 5   # director must hand the learner the floor this often
+TURNS_PER_PHASE = 4
+DAY = 86400
+
+
+# ---------- sessions & panel ----------
+def get_topic(title):
+    t = db.one("SELECT * FROM topics WHERE user_id=1 AND title=?", (title,))
+    if t:
+        return t
+    cur = db.execute("INSERT INTO topics(user_id,title) VALUES (1,?)", (title,))
+    return db.one("SELECT * FROM topics WHERE id=?", (cur.lastrowid,))
+
+
+def propose_panel(mode):
+    """Director's job: choose roles and give each researcher a lane no one else has."""
+    used, seats = set(), []
+    for seat in mode["agents"]:
+        r = ROLES[seat["role"]]
+        lane = r["lane"]
+        if lane in used:  # keep lanes unique
+            lane = next((k for k in LANES if k not in used and k != "uploads"), None)
+        if lane:
+            used.add(lane)
+        seats.append({"role": seat["role"], "name": r["name"], "model": r["model"], "lane": lane,
+                      "stance": seat["stance"], "voice": r["voice"]})
+    if not used:  # solo modes such as 'Teach the novice': someone must research, so the coach/first seat does
+        pick = next((x for x in seats if x["role"] in ("coach", "tutor")), seats[0])
+        pick["lane"] = "teaching"
+    return seats
+
+
+def save_panel(session_id, seats):
+    db.execute("DELETE FROM agents WHERE session_id=?", (session_id,))
+    lanes = [s["lane"] for s in seats if s.get("lane")]
+    if len(lanes) != len(set(lanes)):
+        raise ValueError("Each agent needs a different source lane")
+    names = set()
+    for s in seats:
+        n = s["name"]
+        while n in names:
+            n += "'"
+        names.add(n)
+        db.execute("INSERT INTO agents(session_id,role,name,model,voice,lane,stance) VALUES (?,?,?,?,?,?,?)",
+                   (session_id, s["role"], n, s["model"], json.dumps(s.get("voice", {})), s.get("lane"), s.get("stance")))
+
+
+def create_session(topic_title, mode_id, user_sources=None):
+    mode = MODE_BY_ID[mode_id]
+    topic = get_topic(topic_title.strip())
+    cur = db.execute("INSERT INTO sessions(topic_id,mode_id,status,started_at,extra) VALUES (?,?,?,?,?)",
+                     (topic["id"], mode_id, "planning", db.now(), json.dumps({"user_sources": user_sources or []})))
+    sid = cur.lastrowid
+    save_panel(sid, propose_panel(mode))
+    return sid
+
+
+def agent_view(a):
+    r = ROLES[a["role"]]
+    return {**a, "voice": db.jl(a["voice"], {}), "title": r["title"], "color": r["color"], "shape": r["shape"],
+            "lane_label": LANES[a["lane"]]["label"] if a["lane"] else None}
+
+
+def full_session(sid):
+    s = db.one("SELECT s.*, t.title AS topic FROM sessions s JOIN topics t ON t.id=s.topic_id WHERE s.id=?", (sid,))
+    if not s:
+        return None
+    s["pretest"] = db.jl(s["pretest"], {})
+    s["minutes"] = db.jl(s["minutes"])
+    s["extra"] = db.jl(s["extra"], {})
+    s["agents"] = [agent_view(a) for a in db.query("SELECT * FROM agents WHERE session_id=? ORDER BY id", (sid,))]
+    s["sources"] = [{**x, "tags": db.jl(x["tags"], [])} for x in db.query("SELECT * FROM sources WHERE session_id=? ORDER BY id", (sid,))]
+    mode = MODE_BY_ID[s["mode_id"]]
+    s["mode"] = {k: mode[k] for k in ("id", "label", "method", "solo_or_group", "phases", "learner_must", "min_minutes")}
+    s["phase"] = mode["phases"][min(s["phase_idx"], len(mode["phases"]) - 1)]
+    s["phase_text"] = PHASE_TEXT.get(s["phase"], "")
+    s["budget"] = {"spent": round(s["cost"], 4), "limit": llm.SESSION_BUDGET_USD,
+                   "warn": s["cost"] >= 0.8 * llm.SESSION_BUDGET_USD}
+    s["live"] = llm.live()
+    return s
+
+
+def add_cost(sid, c):
+    if c:
+        db.execute("UPDATE sessions SET cost=cost+? WHERE id=?", (c, sid))
+
+
+def over_budget(sid):
+    r = db.one("SELECT cost FROM sessions WHERE id=?", (sid,))
+    return r["cost"] >= llm.SESSION_BUDGET_USD
+
+
+# ---------- research ----------
+def start_research(sid):
+    db.execute("UPDATE sessions SET status='researching' WHERE id=? AND status IN ('planning','researching')", (sid,))
+    threading.Thread(target=_research_job, args=(sid,), daemon=True).start()
+
+
+def _research_job(sid):
+    try:
+        s = full_session(sid)
+        topic = s["topic"]
+        # user's own sources go in first (lane: uploads), owned by no agent
+        for u in s["extra"].get("user_sources", []):
+            if u.get("url"):
+                registry.register(sid, None, u["url"], u.get("title") or u["url"], takeaway=u.get("note", "Your source"), tags=["upload"])
+        researchers = [a for a in s["agents"] if a["lane"]]
+        subs = demo.sub_questions(topic, len(researchers))
+        threads = []
+        for i, a in enumerate(researchers):
+            t = threading.Thread(target=_research_agent, args=(sid, a, topic, subs[i % len(subs)]), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+        # pretest questions + chair's shared pack
+        qs = demo.pretest(topic)
+        if llm.live() and not over_budget(sid):
+            try:
+                text, c = llm.complete("haiku", "You write short diagnostic questions.",
+                                       [{"role": "user", "content": f"Write exactly 3 short pretest questions on '{topic}' as a JSON array of strings."}], 300)
+                add_cost(sid, c)
+                parsed = llm.parse_json(text, None)
+                if isinstance(parsed, list) and len(parsed) >= 3:
+                    qs = [str(x) for x in parsed[:3]]
+            except Exception:
+                pass
+        db.execute("UPDATE sessions SET pretest=?, status='warmup' WHERE id=?", (json.dumps({"questions": qs}), sid))
+    except Exception as e:  # never leave a session stuck
+        db.execute("UPDATE sessions SET status='warmup', extra=? WHERE id=?",
+                   (json.dumps({"research_error": str(e)}), sid))
+
+
+def _research_agent(sid, a, topic, sub_question):
+    db.execute("UPDATE agents SET status='searching' WHERE id=?", (a["id"],))
+    lane = LANES[a["lane"]]
+    found, brief, position = [], "", ""
+    if llm.live() and not over_budget(sid):
+        try:
+            found, brief, position = _research_live(sid, a, topic, sub_question, lane)
+        except Exception as e:
+            brief = f"(live research failed: {e}; using demo links)"
+            found = []
+    if not found:
+        found = demo.sources_for(topic, lane["label"], lane["domains"], a["name"])
+        b = demo.brief({**a, "role": a["title"]}, topic, sub_question, found)
+        brief, position = (brief + " " if brief else "") + b["brief"], b["position"]
+    accepted = 0
+    for src in found:
+        if accepted >= 5:
+            break
+        ok, reason, row = registry.register(sid, a["id"], src["url"], src.get("title", ""), src.get("page_age", ""),
+                                            src.get("takeaway", ""), src.get("quote", ""), [a["lane"]])
+        if ok:
+            accepted += 1
+    db.execute("UPDATE agents SET status='done', brief=?, position=? WHERE id=?", (brief, position, a["id"]))
+
+
+def _research_live(sid, a, topic, sub_question, lane):
+    persona = (f"You are {a['name']}, the {a['title']}. Job: {ROLES[a['role']]['job']} Lane: {lane['label']}. {RULES}")
+    prompt = (f"Topic: {topic}\nYour sub-question: {sub_question}\n"
+              "Search your lane, then reply ONLY with JSON: "
+              '{"sources":[{"url":"...","takeaway":"one line in your own words","quote":"<=150 chars"}],'
+              '"brief":"one page: what each source says","position":"the position you take into the call"}. '
+              "Use 3-5 different sources you found; do not include sources from search results you did not use.")
+    text, results, c = llm.research(a["model"], persona, prompt, lane["domains"], 8)
+    add_cost(sid, c)
+    data = llm.parse_json(text, {}) or {}
+    by_url = {registry.normalise_url(r["url"]): r for r in results}
+    out = []
+    for s in data.get("sources", []):
+        r = by_url.get(registry.normalise_url(s.get("url", "")))
+        if not r:  # agents may only cite what the search tool actually returned
+            continue
+        out.append({"url": r["url"], "title": r["title"], "page_age": r["page_age"],
+                    "takeaway": s.get("takeaway", ""), "quote": s.get("quote", "")})
+    for r in results:  # backfill with unused search hits so the board is not empty
+        if len(out) < 4 and registry.normalise_url(r["url"]) not in {registry.normalise_url(o["url"]) for o in out}:
+            out.append({"url": r["url"], "title": r["title"], "page_age": r["page_age"], "takeaway": "", "quote": ""})
+    return out, data.get("brief", ""), data.get("position", "")
+
+
+# ---------- warm-up & go live ----------
+def save_warmup(sid, answers, position):
+    s = full_session(sid)
+    pre = s["pretest"]
+    pre.update({"answers": answers, "position": position})
+    db.execute("UPDATE sessions SET pretest=? WHERE id=?", (json.dumps(pre), sid))
+
+
+def go_live(sid):
+    db.execute("UPDATE sessions SET status='live', started_at=? WHERE id=?", (db.now(), sid))
+
+
+def next_phase(sid):
+    s = full_session(sid)
+    if s["phase_idx"] < len(s["mode"]["phases"]) - 1:
+        db.execute("UPDATE sessions SET phase_idx=phase_idx+1 WHERE id=?", (sid,))
+
+
+# ---------- the call: turn manager ----------
+def _turns(sid):
+    return db.query("SELECT * FROM turns WHERE session_id=? ORDER BY id", (sid,))
+
+
+def add_turn(sid, speaker, text, agent_id=None, cited=None, kind="say", phase=""):
+    cur = db.execute("INSERT INTO turns(session_id,speaker,agent_id,text,cited_source_ids,t,kind,phase) VALUES (?,?,?,?,?,?,?,?)",
+                     (sid, speaker, agent_id, text, json.dumps(cited or []), db.now(), kind, phase))
+    return db.one("SELECT * FROM turns WHERE id=?", (cur.lastrowid,))
+
+
+def pick_speaker(s, turns, addressed=None):
+    """Director heuristics: addressed first, then challenge quota, then least-recently-spoken."""
+    agents = s["agents"]
+    if addressed:
+        for a in agents:
+            if a["id"] == addressed:
+                return a
+    agent_turns = [t for t in turns if t["speaker"] == "agent"]
+    recent = agent_turns[-4:]
+    challenged = any(t["kind"] == "challenge" for t in recent)
+    phase = s["phase"]
+    last = agent_turns[-1]["agent_id"] if agent_turns else None
+    # phase-specific lead: the chair opens a phase; tutor/coach/novice own certain phases
+    lead = {"warmup_attempt": "tutor", "consolidate": "tutor", "score_gaps": "coach", "teach": "novice",
+            "probe": "novice", "quiz": "coach", "apply": "coach"}.get(phase)
+    chair = next((a for a in agents if a["role"] == "chair"), None)
+    phase_turns = [t for t in turns if t["phase"] == phase]
+    if not phase_turns and chair and last != chair["id"]:
+        return chair
+    if not challenged:
+        crit = [a for a in agents if a["role"] in ("critic", "novice", "coach") and a["id"] != last]
+        if crit:
+            return crit[0]
+    if lead:
+        for a in agents:
+            if a["role"] == lead and a["id"] != last and (len(phase_turns) % 2 == 0):
+                return a
+    last_spoke = {a["id"]: -1 for a in agents}
+    for i, t in enumerate(agent_turns):
+        last_spoke[t["agent_id"]] = i
+    pool = [a for a in agents if a["id"] != last] or agents
+    return min(pool, key=lambda a: last_spoke[a["id"]])
+
+
+def _agent_text(s, a, turns, user_said, want_evidence, simpler):
+    """Return (text, cited_source_ids)."""
+    mine = [x for x in s["sources"] if x["agent_id"] == a["id"]]
+    pool = mine or s["sources"]
+    n_agent = len([t for t in turns if t["speaker"] == "agent"])
+    if llm.live() and not over_budget(s["id"]):
+        try:
+            return _agent_text_live(s, a, turns, user_said, want_evidence, simpler)
+        except Exception:
+            pass
+    src = pool[n_agent % len(pool)] if pool else None
+    take = f"(see {src['site']}) [S{src['id']}]" if src else "(from general knowledge)"
+    text = demo.turn_text({"role_key": a["role"]}, s["topic"], s["phase_text"], "friend", a["lane_label"] or "my lane",
+                          take, n_agent, user_said)
+    if want_evidence and src:
+        text = f"Evidence: {src['title']} [S{src['id']}]. {src['takeaway']}"
+    if simpler:
+        text = "Simply put: " + text.split(".")[0] + "."
+    return text, ([src["id"]] if src and f"[S{src['id']}]" in text else [])
+
+
+def _agent_text_live(s, a, turns, user_said, want_evidence, simpler):
+    registry_txt = "\n".join(f"[S{x['id']}] {x['title']} ({x['site']}): {x['takeaway']}" for x in s["sources"])
+    briefs = "\n".join(f"{x['name']}: {x['position'] or ''}" for x in s["agents"])
+    stance = f" Your stance: {a['stance']}." if a["stance"] else ""
+    system = (f"You are {a['name']}, the {a['title']} in a study call on '{s['topic']}' using the "
+              f"'{s['mode']['label']}' method. {ROLES[a['role']]['job']}{stance}\n"
+              f"Current phase: {s['phase']}: {s['phase_text']}\nSource registry (only these may be cited):\n{registry_txt}\n"
+              f"Panel positions:\n{briefs}\n{RULES}\nAlways address the learner directly when they just spoke. "
+              "Never end the call. Speak naturally, no markdown.")
+    msgs = []
+    for t in turns[-12:]:
+        who = "Learner" if t["speaker"] == "user" else next((x["name"] for x in s["agents"] if x["id"] == t["agent_id"]), "Agent")
+        msgs.append(f"{who}: {t['text']}")
+    ask = "\n".join(msgs) or "(call just started)"
+    if want_evidence:
+        ask += "\n[Learner asked: show me the evidence. Cite a registered source or say you can't.]"
+    if simpler:
+        ask += "\n[Learner asked: explain simpler.]"
+    ask += f"\nNow speak as {a['name']}."
+    text, c = llm.complete(a["model"], system, [{"role": "user", "content": ask}], 260)
+    add_cost(s["id"], c)
+    text = re.sub(rf"^{re.escape(a['name'])}:\s*", "", text.strip())
+    valid = {x["id"] for x in s["sources"]}
+    cited = [int(i) for i in re.findall(r"\[S(\d+)\]", text) if int(i) in valid]
+    text = re.sub(r"\[S(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in valid else "", text)
+    return text, cited
+
+
+def take_turn(sid, user_text=None, addressed=None, action=None):
+    """One step of the call. Returns {turn, floor, phase...}. Agents never end the call."""
+    s = full_session(sid)
+    if s["status"] != "live":
+        raise ValueError("call is not live")
+    turns = _turns(sid)
+    if user_text:
+        add_turn(sid, "user", user_text, kind="user", phase=s["phase"])
+        turns = _turns(sid)
+    a = pick_speaker(s, [t for t in turns], addressed)
+    text, cited = _agent_text(s, a, turns, user_text, action == "evidence", action == "simpler")
+    kind = "challenge" if a["role"] in ("critic", "novice", "coach") or re.search(r"\b(disagree|push back|but|counter)\b", text, re.I) else "say"
+    t = add_turn(sid, "agent", text, a["id"], cited, kind, s["phase"])
+    since_user = 0
+    for x in reversed(_turns(sid)):
+        if x["speaker"] == "user":
+            break
+        since_user += 1
+    phase_agent_turns = len([x for x in _turns(sid) if x["phase"] == s["phase"] and x["speaker"] == "agent"])
+    done_all = s["phase_idx"] >= len(s["mode"]["phases"]) - 1
+    return {"turn": _turn_view(t, s), "floor": "user" if since_user >= AGENT_TURNS_BEFORE_USER else None,
+            "phase_turns": phase_agent_turns, "suggest_next_phase": phase_agent_turns >= TURNS_PER_PHASE and not done_all,
+            "closing_offer": done_all and phase_agent_turns >= 2, "board": idea_board(sid), "session": full_session(sid)}
+
+
+def _turn_view(t, s):
+    ag = next((a for a in s["agents"] if a["id"] == t["agent_id"]), None)
+    return {**t, "cited_source_ids": db.jl(t["cited_source_ids"], []), "agent": ag}
+
+
+def idea_board(sid):
+    """Agreed / Disputed / Open, derived from the turns (cheap, deterministic)."""
+    turns = _turns(sid)
+    board = {"agreed": [], "disputed": [], "open": [], "pinned": []}
+    for t in turns:
+        if t["kind"] == "pin":
+            board["pinned"].append(t["text"])
+        elif t["kind"] == "challenge" and t["speaker"] == "agent":
+            board["disputed"].append(t["text"][:110])
+        elif t["speaker"] == "user" and "?" in t["text"]:
+            board["open"].append(t["text"][:110])
+    agent_say = [t for t in turns if t["speaker"] == "agent" and t["kind"] == "say" and db.jl(t["cited_source_ids"], [])]
+    board["agreed"] = [t["text"][:110] for t in agent_say[-3:]]
+    for k in ("disputed", "open", "pinned"):
+        board[k] = board[k][-4:]
+    return board
+
+
+def pin(sid, text):
+    add_turn(sid, "user", text, kind="pin", phase="")
+
+
+# ---------- end of call: recall, minutes, cards ----------
+def _words(txt):
+    return {w for w in re.findall(r"[a-z]{4,}", (txt or "").lower())}
+
+
+def end_call(sid, recall, verdict=""):
+    s = full_session(sid)
+    turns = _turns(sid)
+    pre = s["pretest"]
+    pre_text = " ".join(pre.get("answers", []) + [pre.get("position", "")])
+    corpus = _words(" ".join(x["takeaway"] + " " + x["title"] for x in s["sources"]) + " " +
+                    " ".join(t["text"] for t in turns if t["speaker"] == "agent"))
+    def overlap(t):
+        w = _words(t)
+        return round(min(10, 10 * len(w & corpus) / max(6, len(w)) * 1.5), 1) if w else 0.0
+    scores = {"pretest": overlap(pre_text), "recall": overlap(recall), "explanation": None, "fix": None}
+    user_turns = [t for t in turns if t["speaker"] == "user" and t["kind"] == "user"]
+    contrib = {"spoke": len(user_turns), "questions": sum("?" in t["text"] for t in user_turns),
+               "cited_source": sum(bool(re.search(r"https?://|\[S\d+\]", t["text"])) for t in user_turns),
+               "changed_mind": sum(bool(re.search(r"changed my mind|i was wrong|actually", t["text"], re.I)) for t in user_turns)}
+    minutes = None
+    if llm.live() and not over_budget(sid):
+        try:
+            minutes = _minutes_live(s, turns, recall, scores)
+        except Exception:
+            minutes = None
+    if not minutes:
+        minutes = _minutes_demo(s, turns, recall)
+    if scores["explanation"] is None:
+        scores["explanation"] = minutes.get("explanation_score") or min(10, 3 + len(user_turns))
+        scores["fix"] = minutes.get("explanation_fix") or "Cite a registered source for each claim you make."
+    if minutes.get("recall_score") is not None:
+        scores["recall"] = minutes["recall_score"]
+    if minutes.get("pretest_score") is not None:
+        scores["pretest"] = minutes["pretest_score"]
+    full = {**minutes, "scores": scores, "contribution": contrib, "verdict": verdict,
+            "gain": round(scores["recall"] - scores["pretest"], 1),
+            "sources_by_agent": _sources_by_agent(s), "next_mode": _suggest_next_mode(s)}
+    cards = full.pop("cards")
+    for c in cards[:10]:
+        db.execute("INSERT INTO cards(user_id,topic_id,session_id,question,answer,box,due_at) VALUES (1,?,?,?,?,1,?)",
+                   (s["topic_id"], sid, c["q"], c["a"], db.now() + REVIEW_DAYS[1] * DAY))
+    full["cards_created"] = len(cards[:10])
+    db.execute("UPDATE sessions SET status='ended', ended_at=?, recall=?, verdict=?, minutes=? WHERE id=?",
+               (db.now(), recall, verdict, json.dumps(full), sid))
+    return full
+
+
+def _sources_by_agent(s):
+    out = {}
+    for x in s["sources"]:
+        name = next((a["name"] for a in s["agents"] if a["id"] == x["agent_id"]), "You")
+        out.setdefault(name, []).append({k: x[k] for k in ("id", "title", "url", "site", "takeaway")})
+    return out
+
+
+def _suggest_next_mode(s):
+    cur = MODE_BY_ID[s["mode_id"]]
+    order = ["teaching" , "controversy", "struggle", "reciprocal", "tbl"]
+    for m in MODE_BY_ID.values():
+        if m["method"] != cur["method"] and m["solo_or_group"] == cur["solo_or_group"]:
+            used = db.one("SELECT 1 FROM sessions s WHERE s.topic_id=? AND s.mode_id=?", (s["topic_id"], m["id"]))
+            if not used:
+                return {"id": m["id"], "label": m["label"]}
+    return None
+
+
+def _minutes_demo(s, turns, recall):
+    agent_turns = [t for t in turns if t["speaker"] == "agent"]
+    user_turns = [t for t in turns if t["speaker"] == "user" and t["kind"] == "user"]
+    disputed = [t["text"][:140] for t in agent_turns if t["kind"] == "challenge"][:3]
+    agreed = [t["text"][:140] for t in agent_turns if t["kind"] == "say"][:3]
+    summary = [f"Topic: {s['topic']} in the '{s['mode']['label']}' mode.",
+               f"{len(agent_turns)} agent turns and {len(user_turns)} contributions from you.",
+               f"{len(s['sources'])} sources were registered across {len({x['agent_id'] for x in s['sources']})} owners.",
+               "Phases covered: " + ", ".join(s["mode"]["phases"][: s["phase_idx"] + 1]) + ".",
+               "Demo minutes: set ANTHROPIC_API_KEY for graded, written minutes."]
+    cards = [{"q": f"What is the main idea behind '{s['topic']}'?", "a": (recall or "Write your own answer from the call.")[:300]}]
+    for x in s["sources"][:6]:
+        if x["takeaway"] and not x["takeaway"].startswith("[Demo]"):
+            cards.append({"q": f"What does {x['site']} say about {s['topic']}?", "a": x["takeaway"]})
+    cards.append({"q": f"Name one objection to the usual view of '{s['topic']}'.", "a": disputed[0] if disputed else "See the minutes."})
+    cards.append({"q": f"Which evidence best supports your view on '{s['topic']}'?", "a": "Your answer, with a registered source."})
+    cards.append({"q": f"Explain '{s['topic']}' to a novice in two sentences.", "a": (recall or "")[:300]})
+    return {"summary": summary, "agreed": agreed, "disputed": disputed,
+            "contributions": [t["text"][:140] for t in user_turns[:4]], "cards": cards}
+
+
+def _minutes_live(s, turns, recall, scores):
+    transcript = "\n".join(f"{'Learner' if t['speaker']=='user' else next((a['name'] for a in s['agents'] if a['id']==t['agent_id']),'?')}: {t['text']}" for t in turns[-80:])
+    pre = s["pretest"]
+    prompt = (f"Topic: {s['topic']}\nMode: {s['mode']['label']}\nPretest Q&A: {json.dumps(pre)}\nTranscript:\n{transcript}\n"
+              f"Learner's closed-book recall:\n{recall}\n\n"
+              "As grader and minute-taker reply ONLY with JSON: {\"summary\":[5 lines],\"agreed\":[..],\"disputed\":[..],"
+              "\"contributions\":[learner contributions each with one correction],\"pretest_score\":0-10,\"recall_score\":0-10,"
+              "\"explanation_score\":1-10,\"explanation_fix\":\"one specific fix\","
+              "\"unsourced_claims\":[claims made without a registered source],"
+              "\"cards\":[{\"q\":..,\"a\":..} 6 to 10 review cards]}")
+    text, c = llm.complete("opus", "You are an accurate grader and minute-taker.", [{"role": "user", "content": prompt}], 2200)
+    add_cost(s["id"], c)
+    d = llm.parse_json(text, None)
+    if not isinstance(d, dict) or not d.get("cards"):
+        return None
+    return d
+
+
+# ---------- spaced review ----------
+def due_cards(limit=20):
+    return db.query("SELECT c.*, t.title AS topic FROM cards c JOIN topics t ON t.id=c.topic_id "
+                    "WHERE c.due_at<=? ORDER BY c.due_at LIMIT ?", (db.now(), limit))
+
+
+def answer_card(card_id, correct):
+    c = db.one("SELECT * FROM cards WHERE id=?", (card_id,))
+    if not c:
+        raise KeyError(card_id)
+    box = min(5, c["box"] + 1) if correct else 1
+    hist = db.jl(c["history"], [])
+    hist.append({"t": db.now(), "ok": bool(correct)})
+    db.execute("UPDATE cards SET box=?, due_at=?, history=? WHERE id=?",
+               (box, db.now() + REVIEW_DAYS[box] * DAY, json.dumps(hist), card_id))
+    _update_mastery(c["topic_id"])
+    return db.one("SELECT * FROM cards WHERE id=?", (card_id,))
+
+
+def _update_mastery(topic_id):
+    """Mastery rises only with review accuracy, weighted toward recent answers - not time spent."""
+    ans = []
+    for c in db.query("SELECT history FROM cards WHERE topic_id=?", (topic_id,)):
+        ans += db.jl(c["history"], [])
+    ans.sort(key=lambda x: x["t"])
+    recent = ans[-30:]
+    if len(recent) < 3:
+        return
+    m = 100 * sum(x["ok"] for x in recent) / len(recent) * min(1, len(recent) / 10)
+    db.execute("UPDATE topics SET mastery=? WHERE id=?", (round(m, 1), topic_id))
+
+
+def streak():
+    days = set()
+    for c in db.query("SELECT history FROM cards"):
+        for h in db.jl(c["history"], []):
+            days.add(int(h["t"] // DAY))
+    d, n = int(db.now() // DAY), 0
+    if d not in days:
+        d -= 1
+    while d in days:
+        n += 1
+        d -= 1
+    return n
+
+
+def progress():
+    topics = db.query("SELECT * FROM topics ORDER BY id DESC")
+    modes_used = {}
+    for r in db.query("SELECT s.topic_id, s.mode_id FROM sessions s WHERE s.status='ended'"):
+        modes_used.setdefault(r["topic_id"], set()).add(r["mode_id"])
+    acc = []
+    for c in db.query("SELECT history FROM cards"):
+        acc += db.jl(c["history"], [])
+    acc.sort(key=lambda x: x["t"])
+    series = [round(100 * sum(x["ok"] for x in acc[max(0, i - 9): i + 1]) / len(acc[max(0, i - 9): i + 1]))
+              for i in range(len(acc))]
+    return {"topics": [{**t, "passport": sorted(modes_used.get(t["id"], []))} for t in topics],
+            "accuracy_series": series, "streak": streak(),
+            "sessions_done": db.one("SELECT COUNT(*) n FROM sessions WHERE status='ended'")["n"]}
