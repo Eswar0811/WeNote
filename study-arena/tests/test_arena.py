@@ -85,3 +85,67 @@ def test_spaced_review(client):
     assert c["box"] == 2 and c["due_at"] > time.time() + 2 * 86400
     c = client.post(f"/api/cards/{cards[0]['id']}/answer", json={"correct": False}).json()
     assert c["box"] == 1
+
+
+def play_to_end(client, sid, mode):
+    """Drive the whole scripted call, answering every learner task."""
+    seen_phases, tasks, guard = set(), 0, 0
+    while guard < 200:
+        guard += 1
+        r = client.post(f"/api/sessions/{sid}/turn", json={}).json()
+        seen_phases.add(r["session"]["phase"])
+        if r["closing_offer"] and not r["task"]:
+            break
+        if r["task"]:
+            tasks += 1
+            client.post(f"/api/sessions/{sid}/turn", json={"user_text": f"my answer {tasks} about tariffs"})
+    return seen_phases, tasks, guard
+
+
+@pytest.mark.parametrize("mode", [m for m in __import__("backend.catalog", fromlist=["x"]).MODE_BY_ID])
+def test_each_mode_runs_every_phase_with_learner_tasks(client, mode):
+    from backend.catalog import MODE_BY_ID
+    s = client.post("/api/sessions", json={"topic": "Who pays for tariffs?", "mode_id": mode}).json()
+    sid = s["id"]
+    client.post(f"/api/sessions/{sid}/research")
+    for _ in range(50):
+        if client.get(f"/api/sessions/{sid}").json()["status"] == "warmup":
+            break
+        time.sleep(0.1)
+    client.post(f"/api/sessions/{sid}/live")
+    phases, tasks, guard = play_to_end(client, sid, mode)
+    assert phases == set(MODE_BY_ID[mode]["phases"]), phases          # every phase reached
+    assert tasks >= 2 and guard < 200                                 # learner had real work to do
+    t = client.get(f"/api/sessions/{sid}/transcript").json()
+    assert sum(x["speaker"] == "user" for x in t) >= tasks            # and it is recorded
+
+
+def test_interrupt_gets_direct_reply_and_script_waits(client):
+    s = client.post("/api/sessions", json={"topic": "t", "mode_id": "teach_solo"}).json()
+    sid = s["id"]
+    client.post(f"/api/sessions/{sid}/research")
+    time.sleep(0.8)
+    client.post(f"/api/sessions/{sid}/live")
+    r1 = client.post(f"/api/sessions/{sid}/turn", json={}).json()
+    r2 = client.post(f"/api/sessions/{sid}/turn", json={"user_text": "wait, what does that mean?", "addressed": r1["turn"]["agent_id"]}).json()
+    assert r2["turn"]["agent_id"] == r1["turn"]["agent_id"] and r2["beat"] == r1["beat"]
+
+
+def test_prefetch_commit_and_stale(client):
+    s = client.post("/api/sessions", json={"topic": "t", "mode_id": "controversy_group"}).json()
+    sid = s["id"]
+    client.post(f"/api/sessions/{sid}/research"); time.sleep(0.8)
+    client.post(f"/api/sessions/{sid}/live")
+    cand = client.post(f"/api/sessions/{sid}/turn/prefetch").json()["cand"]
+    assert cand
+    ok = client.post(f"/api/sessions/{sid}/turn/commit", json={"cand": cand})
+    assert ok.status_code == 200
+    assert client.post(f"/api/sessions/{sid}/turn/commit", json={"cand": cand}).status_code == 409   # stale
+
+
+def test_solo_panel_without_chair_saves(client):
+    s = client.post("/api/sessions", json={"topic": "t", "mode_id": "teach_solo"}).json()
+    agents = [{"role": a["role"], "model": a["model"], "lane": a["lane"]} for a in s["agents"]]
+    assert client.put(f"/api/sessions/{s['id']}/panel", json={"agents": agents}).status_code == 200
+    g = client.post("/api/sessions", json={"topic": "t", "mode_id": "tbl_group"}).json()
+    assert client.put(f"/api/sessions/{g['id']}/panel", json={"agents": [{"role": "coach", "lane": "news"}]}).status_code == 400

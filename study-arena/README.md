@@ -6,13 +6,23 @@ a call room with turn manager, minutes, and spaced review. Voice uses the browse
 
 ## Run
 ```bash
-pip install fastapi uvicorn anthropic
-export ANTHROPIC_API_KEY=sk-ant-...   # optional; without it the app runs in demo mode
+pip install -r requirements.txt
+export ANTHROPIC_API_KEY=sk-ant-...   # optional; or paste it in the app (top-right pill). Without it: demo mode
 uvicorn backend.main:app --port 8000
 ```
 Open http://localhost:8000. Tests: `python -m pytest tests`.
 
 Env vars: `ARENA_SESSION_BUDGET` (USD, default 4), `ARENA_DB` (sqlite path), `ARENA_FORCE_DEMO=1`.
+
+## Voices
+One distinct neural voice per agent (Microsoft Edge online voices through the `edge-tts` package, including Indian-English
+voices). If that service is unreachable the app falls back to the best voices installed in your browser, assigned uniquely
+per agent; you can change each one in the call's Voices tab.
+
+## Scripted modes
+`backend/plan.py` gives every phase of all 10 modes a script of agent beats and learner tasks, so each method actually runs
+(for example: novice questions in *Teach the novice*, side-switching in *Both sides*, graded Q1-Q3 in *Read, test, apply*).
+The call only moves on once the learner has done each task; interruptions get a direct reply and the script waits.
 
 ## Demo vs live
 - **Live** (key set): each agent calls the Messages API with the web search tool restricted to its lane's `allowed_domains`;

@@ -13,6 +13,31 @@ def live() -> bool:
 
 
 _client = None
+last_error = None   # surfaced in the UI so a bad key is visible, not silent
+
+
+def load_env():
+    """Read study-arena/.env (KEY=value lines) so a key saved from the Settings screen survives restarts."""
+    path = os.path.join(os.path.dirname(__file__), "..", ".env")
+    if os.path.exists(path):
+        for line in open(path):
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.strip().split("=", 1)
+                os.environ.setdefault(k, v)
+
+
+def save_key(key):
+    global _client, last_error
+    key = key.strip()
+    path = os.path.join(os.path.dirname(__file__), "..", ".env")
+    with open(path, "w") as f:
+        f.write(f"ANTHROPIC_API_KEY={key}\n")
+    os.chmod(path, 0o600)
+    os.environ["ANTHROPIC_API_KEY"] = key
+    _client, last_error = None, None
+
+
+load_env()
 
 
 def client():

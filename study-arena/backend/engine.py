@@ -4,7 +4,7 @@ import re
 import threading
 import time
 
-from . import db, demo, llm, registry
+from . import db, demo, llm, plan, registry
 from .catalog import LANES, MODE_BY_ID, MODELS, PHASE_TEXT, REVIEW_DAYS, ROLES, RULES
 
 AGENT_TURNS_BEFORE_USER = 5   # director must hand the learner the floor this often
@@ -148,6 +148,7 @@ def _research_agent(sid, a, topic, sub_question):
         try:
             found, brief, position = _research_live(sid, a, topic, sub_question, lane)
         except Exception as e:
+            llm.last_error = str(e)
             brief = f"(live research failed: {e}; using demo links)"
             found = []
     if not found:
@@ -199,17 +200,28 @@ def save_warmup(sid, answers, position):
 
 def go_live(sid):
     db.execute("UPDATE sessions SET status='live', started_at=? WHERE id=?", (db.now(), sid))
+    if full_session(sid)["extra"].get("beat") is None:
+        set_extra(sid, beat=0)
 
 
 def next_phase(sid):
     s = full_session(sid)
     if s["phase_idx"] < len(s["mode"]["phases"]) - 1:
         db.execute("UPDATE sessions SET phase_idx=phase_idx+1 WHERE id=?", (sid,))
+        set_extra(sid, beat=0)
 
 
 # ---------- the call: turn manager ----------
 def _turns(sid):
     return db.query("SELECT * FROM turns WHERE session_id=? ORDER BY id", (sid,))
+
+
+def set_extra(sid, **kw):
+    with db._lock:
+        row = db.one("SELECT extra FROM sessions WHERE id=?", (sid,))
+        ex = db.jl(row["extra"], {}) or {}
+        ex.update(kw)
+        db.execute("UPDATE sessions SET extra=? WHERE id=?", (json.dumps(ex), sid))
 
 
 def add_turn(sid, speaker, text, agent_id=None, cited=None, kind="say", phase=""):
@@ -219,80 +231,96 @@ def add_turn(sid, speaker, text, agent_id=None, cited=None, kind="say", phase=""
 
 
 def pick_speaker(s, turns, addressed=None):
-    """Director heuristics: addressed first, then challenge quota, then least-recently-spoken."""
+    """For replies to interruptions: the addressed agent, else the Critic if no challenge lately, else least recent."""
     agents = s["agents"]
     if addressed:
         for a in agents:
             if a["id"] == addressed:
                 return a
     agent_turns = [t for t in turns if t["speaker"] == "agent"]
-    recent = agent_turns[-4:]
-    challenged = any(t["kind"] == "challenge" for t in recent)
-    phase = s["phase"]
     last = agent_turns[-1]["agent_id"] if agent_turns else None
-    # phase-specific lead: the chair opens a phase; tutor/coach/novice own certain phases
-    lead = {"warmup_attempt": "tutor", "consolidate": "tutor", "score_gaps": "coach", "teach": "novice",
-            "probe": "novice", "quiz": "coach", "apply": "coach"}.get(phase)
-    chair = next((a for a in agents if a["role"] == "chair"), None)
-    phase_turns = [t for t in turns if t["phase"] == phase]
-    if not phase_turns and chair and last != chair["id"]:
-        return chair
-    if not challenged:
-        crit = [a for a in agents if a["role"] in ("critic", "novice", "coach") and a["id"] != last]
-        if crit:
-            return crit[0]
-    if lead:
-        for a in agents:
-            if a["role"] == lead and a["id"] != last and (len(phase_turns) % 2 == 0):
-                return a
     last_spoke = {a["id"]: -1 for a in agents}
     for i, t in enumerate(agent_turns):
         last_spoke[t["agent_id"]] = i
     pool = [a for a in agents if a["id"] != last] or agents
+    if not any(t["kind"] == "challenge" for t in agent_turns[-4:]):
+        crit = [a for a in pool if a["role"] in ("critic", "novice", "coach")]
+        if crit:
+            return crit[0]
     return min(pool, key=lambda a: last_spoke[a["id"]])
 
 
-def _agent_text(s, a, turns, user_said, want_evidence, simpler):
+class _Fmt(dict):
+    def __missing__(self, k):
+        return "{" + k + "}"
+
+
+def _last_user(turns):
+    for t in reversed(turns):
+        if t["speaker"] == "user" and t["kind"] == "user":
+            return t["text"].strip()
+    return ""
+
+
+def _source_for(s, a, turns):
+    mine = [x for x in s["sources"] if x["agent_id"] == a["id"]] or s["sources"]
+    if not mine:
+        return None
+    n = len([t for t in turns if t["agent_id"] == a["id"]])
+    return mine[n % len(mine)]
+
+
+def _agent_text(s, a, turns, user_said, directive=None, demo_tpl=None, want_evidence=False, simpler=False, reply=False):
     """Return (text, cited_source_ids)."""
-    mine = [x for x in s["sources"] if x["agent_id"] == a["id"]]
-    pool = mine or s["sources"]
-    n_agent = len([t for t in turns if t["speaker"] == "agent"])
     if llm.live() and not over_budget(s["id"]):
         try:
-            return _agent_text_live(s, a, turns, user_said, want_evidence, simpler)
-        except Exception:
-            pass
-    src = pool[n_agent % len(pool)] if pool else None
-    take = f"(see {src['site']}) [S{src['id']}]" if src else "(from general knowledge)"
-    text = demo.turn_text({"role_key": a["role"]}, s["topic"], s["phase_text"], "friend", a["lane_label"] or "my lane",
-                          take, n_agent, user_said)
-    if want_evidence and src:
-        text = f"Evidence: {src['title']} [S{src['id']}]. {src['takeaway']}"
-    if simpler:
-        text = "Simply put: " + text.split(".")[0] + "."
+            return _agent_text_live(s, a, turns, user_said, directive, want_evidence, simpler, reply)
+        except Exception as e:
+            llm.last_error = str(e)
+    src = _source_for(s, a, turns)
+    take = f"{src['site']} has material on this [S{src['id']}]." if src else "(from general knowledge)"
+    if src and src["takeaway"] and not src["takeaway"].startswith("[Demo]"):
+        take = f"{src['takeaway']} [S{src['id']}]"
+    said = user_said[:90] + ("…" if len(user_said) > 90 else "") if user_said else "your point"
+    fm = _Fmt(topic=s["topic"], take=take, site=src["site"] if src else "my sources", lane=a["lane_label"] or "my lane",
+              title=a["title"], user_said=said, name=a["name"])
+    if reply or not demo_tpl:
+        if want_evidence and src:
+            text = f"Evidence: {src['title']} [S{src['id']}]. {src['takeaway'] or ''}".strip()
+        elif simpler:
+            text = f"Simply put: it is about {s['topic']}, and what matters is who is affected and why. {take}"
+        else:
+            text = f"On \u201c{said}\u201d: from {a['lane_label'] or 'general knowledge'}, {take}"
+    else:
+        text = demo_tpl.format_map(fm)
     return text, ([src["id"]] if src and f"[S{src['id']}]" in text else [])
 
 
-def _agent_text_live(s, a, turns, user_said, want_evidence, simpler):
-    registry_txt = "\n".join(f"[S{x['id']}] {x['title']} ({x['site']}): {x['takeaway']}" for x in s["sources"])
-    briefs = "\n".join(f"{x['name']}: {x['position'] or ''}" for x in s["agents"])
-    stance = f" Your stance: {a['stance']}." if a["stance"] else ""
-    system = (f"You are {a['name']}, the {a['title']} in a study call on '{s['topic']}' using the "
-              f"'{s['mode']['label']}' method. {ROLES[a['role']]['job']}{stance}\n"
-              f"Current phase: {s['phase']}: {s['phase_text']}\nSource registry (only these may be cited):\n{registry_txt}\n"
-              f"Panel positions:\n{briefs}\n{RULES}\nAlways address the learner directly when they just spoke. "
-              "Never end the call. Speak naturally, no markdown.")
+def _agent_text_live(s, a, turns, user_said, directive, want_evidence, simpler, reply):
+    registry_txt = "\n".join(f"[S{x['id']}] {x['title']} ({x['site']}): {x['takeaway']} {('\u201c' + x['quote'] + '\u201d') if x['quote'] else ''}" for x in s["sources"])
+    briefs = "\n".join(f"{x['name']} ({x['title']}): {x['position'] or ''}" for x in s["agents"])
+    stance = f" Your assigned stance: {a['stance']} the proposition." if a["stance"] else ""
+    system = (f"You are {a['name']}, the {a['title']} in a spoken study call on '{s['topic']}' using the "
+              f"'{s['mode']['label']}' learning method ({s['mode']['method'].replace('_', ' ')}). {ROLES[a['role']]['job']}{stance}\n"
+              f"Current phase: {s['phase']}: {s['phase_text']}\nSource registry (cite ONLY these, as [S<id>]):\n{registry_txt}\n"
+              f"Panel positions:\n{briefs}\n{RULES}\n"
+              "You are SPEAKING aloud: natural, warm, conversational sentences, no markdown, no lists, no stage directions. "
+              "Address the learner directly. Never end the call.")
     msgs = []
-    for t in turns[-12:]:
+    for t in turns[-14:]:
         who = "Learner" if t["speaker"] == "user" else next((x["name"] for x in s["agents"] if x["id"] == t["agent_id"]), "Agent")
         msgs.append(f"{who}: {t['text']}")
     ask = "\n".join(msgs) or "(call just started)"
+    if reply:
+        ask += "\n[The learner interrupted. Reply directly and helpfully to what they just said, then stop.]"
+    elif directive:
+        ask += f"\n[Your task this turn: {directive}]"
     if want_evidence:
         ask += "\n[Learner asked: show me the evidence. Cite a registered source or say you can't.]"
     if simpler:
-        ask += "\n[Learner asked: explain simpler.]"
+        ask += "\n[Learner asked: explain simpler, with a concrete everyday example.]"
     ask += f"\nNow speak as {a['name']}."
-    text, c = llm.complete(a["model"], system, [{"role": "user", "content": ask}], 260)
+    text, c = llm.complete(a["model"], system, [{"role": "user", "content": ask}], 280)
     add_cost(s["id"], c)
     text = re.sub(rf"^{re.escape(a['name'])}:\s*", "", text.strip())
     valid = {x["id"] for x in s["sources"]}
@@ -301,29 +329,96 @@ def _agent_text_live(s, a, turns, user_said, want_evidence, simpler):
     return text, cited
 
 
-def take_turn(sid, user_text=None, addressed=None, action=None):
-    """One step of the call. Returns {turn, floor, phase...}. Agents never end the call."""
+def _ctx(sid):
     s = full_session(sid)
     if s["status"] != "live":
         raise ValueError("call is not live")
-    turns = _turns(sid)
-    if user_text:
-        add_turn(sid, "user", user_text, kind="user", phase=s["phase"])
-        turns = _turns(sid)
-    a = pick_speaker(s, [t for t in turns], addressed)
-    text, cited = _agent_text(s, a, turns, user_text, action == "evidence", action == "simpler")
-    kind = "challenge" if a["role"] in ("critic", "novice", "coach") or re.search(r"\b(disagree|push back|but|counter)\b", text, re.I) else "say"
-    t = add_turn(sid, "agent", text, a["id"], cited, kind, s["phase"])
+    beats = plan.beats_for(s)
+    return s, beats, s["extra"].get("beat", 0)
+
+
+def _kind(a, text):
+    return "challenge" if a["role"] in ("critic", "novice", "coach") or re.search(r"\b(disagree|push back|counter|weakness|attack)\b", text, re.I) else "say"
+
+
+def _response(sid, turn_row=None, phase_changed=False):
+    s, beats, p = _ctx(sid)
+    last_phase = s["phase_idx"] >= len(s["mode"]["phases"]) - 1
+    task = None
+    if p < len(beats) and beats[p].get("learner"):
+        task = beats[p]["task"].format_map(_Fmt(topic=s["topic"]))
+    closing = last_phase and p >= len(beats)
     since_user = 0
     for x in reversed(_turns(sid)):
         if x["speaker"] == "user":
             break
         since_user += 1
-    phase_agent_turns = len([x for x in _turns(sid) if x["phase"] == s["phase"] and x["speaker"] == "agent"])
-    done_all = s["phase_idx"] >= len(s["mode"]["phases"]) - 1
-    return {"turn": _turn_view(t, s), "floor": "user" if since_user >= AGENT_TURNS_BEFORE_USER else None,
-            "phase_turns": phase_agent_turns, "suggest_next_phase": phase_agent_turns >= TURNS_PER_PHASE and not done_all,
-            "closing_offer": done_all and phase_agent_turns >= 2, "board": idea_board(sid), "session": full_session(sid)}
+    floor = "user" if (task or closing or since_user >= AGENT_TURNS_BEFORE_USER) else None
+    return {"turn": _turn_view(turn_row, s) if turn_row else None, "floor": floor, "task": task,
+            "beat": p, "beats": len(beats), "phase_changed": phase_changed, "phase_done": p >= len(beats) and not last_phase,
+            "closing_offer": closing, "board": idea_board(sid), "session": s}
+
+
+def _advance_phase_if_done(sid):
+    """Move on when the phase's beats are exhausted. Returns True if the phase changed."""
+    s, beats, p = _ctx(sid)
+    if p >= len(beats) and s["phase_idx"] < len(s["mode"]["phases"]) - 1:
+        db.execute("UPDATE sessions SET phase_idx=phase_idx+1 WHERE id=?", (sid,))
+        set_extra(sid, beat=0)
+        return True
+    return False
+
+
+def propose_turn(sid):
+    """Generate the next agent beat WITHOUT saving it (so it can be prefetched while another agent speaks)."""
+    s, beats, p = _ctx(sid)
+    if p >= len(beats) or beats[p].get("learner"):
+        return None
+    turns = _turns(sid)
+    b = beats[p]
+    a = next(x for x in s["agents"] if x["id"] == b["agent_id"])
+    text, cited = _agent_text(s, a, turns, _last_user(turns), b["dir"], b["demo"])
+    return {"agent_id": a["id"], "text": text, "cited": cited, "kind": _kind(a, text),
+            "key": [len(turns), p, s["phase_idx"]]}
+
+
+def commit_turn(sid, cand):
+    s, beats, p = _ctx(sid)
+    if cand.get("key") != [len(_turns(sid)), p, s["phase_idx"]]:
+        raise ValueError("stale")
+    t = add_turn(sid, "agent", cand["text"], cand["agent_id"], cand["cited"], cand["kind"], s["phase"])
+    set_extra(sid, beat=p + 1)
+    return _response(sid, t)
+
+
+def take_turn(sid, user_text=None, addressed=None, action=None):
+    """One step of the call. Agents never end the call; the learner's words always get a direct reply."""
+    s, beats, p = _ctx(sid)
+    changed = False
+    if user_text:
+        add_turn(sid, "user", user_text, kind="user", phase=s["phase"])
+        cur = beats[p] if p < len(beats) else None
+        if cur and cur.get("learner") and not addressed:
+            set_extra(sid, beat=p + 1)       # the learner completed the task: go on with the script
+        else:                                  # an interruption or a question: reply directly, script waits
+            turns = _turns(sid)
+            a = pick_speaker(s, turns, addressed)
+            text, cited = _agent_text(s, a, turns, user_text, reply=True)
+            t = add_turn(sid, "agent", text, a["id"], cited, _kind(a, text), s["phase"])
+            return _response(sid, t)
+    elif action:
+        turns = _turns(sid)
+        last = next((t for t in reversed(turns) if t["speaker"] == "agent"), None)
+        a = next((x for x in s["agents"] if last and x["id"] == last["agent_id"]), s["agents"][0])
+        text, cited = _agent_text(s, a, turns, _last_user(turns), want_evidence=action == "evidence",
+                                  simpler=action == "simpler", reply=True)
+        t = add_turn(sid, "agent", text, a["id"], cited, "say", s["phase"])
+        return _response(sid, t)
+    changed = _advance_phase_if_done(sid)
+    cand = propose_turn(sid)
+    if not cand:
+        return _response(sid, None, changed)
+    return commit_turn(sid, cand) | {"phase_changed": changed}
 
 
 def _turn_view(t, s):

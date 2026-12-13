@@ -152,3 +152,6 @@ MODES = [
 MODE_BY_ID = {m["id"]: m for m in MODES}
 
 REVIEW_DAYS = {1: 1, 2: 3, 3: 7, 4: 14, 5: 30}
+
+# Neural voices (Microsoft Edge online voices via the edge-tts package): one distinct, natural voice per role.
+TTS = {'chair': ('en-IN-NeerjaNeural', '+0%', '+0Hz'), 'historian': ('en-GB-RyanNeural', '-4%', '+0Hz'), 'theorist': ('en-US-JennyNeural', '+0%', '+0Hz'), 'empiricist': ('en-IN-PrabhatNeural', '+0%', '+0Hz'), 'policy': ('en-GB-SoniaNeural', '+0%', '+0Hz'), 'frontier': ('en-US-GuyNeural', '+4%', '+0Hz'), 'critic': ('en-US-AriaNeural', '+3%', '+0Hz'), 'novice': ('en-US-AnaNeural', '+3%', '+4Hz'), 'coach': ('en-US-ChristopherNeural', '-2%', '+0Hz'), 'tutor': ('en-AU-NatashaNeural', '-2%', '+0Hz')}
